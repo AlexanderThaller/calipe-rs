@@ -19,6 +19,7 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       forAllSystems =
         f:
@@ -66,7 +67,7 @@
           meta = {
             description = "Lightweight system metrics agent with a Prometheus endpoint";
             mainProgram = "calipers";
-            platforms = pkgs.lib.platforms.linux ++ pkgs.lib.platforms.freebsd;
+            platforms = with pkgs.lib.platforms; linux ++ freebsd ++ darwin;
           };
         };
     in
@@ -99,9 +100,14 @@
 
       nixosModules.default = import ./nix/module.nix self;
 
-      checks = forAllSystems (pkgs: {
-        inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) calipers;
-        nixos-module = import ./nix/tests/module.nix { inherit self pkgs; };
-      });
+      checks = forAllSystems (
+        pkgs:
+        {
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) calipers;
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-module = import ./nix/tests/module.nix { inherit self pkgs; };
+        }
+      );
     };
 }
