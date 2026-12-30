@@ -20,8 +20,13 @@
 //! in the modes user, system, idle and nice (interrupt time is part of system).
 //! The kernel's counters are 32 bits wide: a CPU's wrap after 497 days, their
 //! sum (`HOST_CPU_LOAD_INFO`) after 31 days on 16 CPUs. So the total is summed
-//! here from per-CPU counters that are accumulated across wraps. macOS has no
-//! public interface for temperatures and current frequencies.
+//! here from per-CPU counters that are accumulated across wraps.
+//!
+//! macOS has no public interface for temperatures and frequencies.
+//! `temperature` uses a private one, which may break with any release: the
+//! `tdie` sensors spread over the chip. They can't be told apart by CPU (and
+//! some may sit on the GPU), so only the hottest one and the average are
+//! exported.
 
 // The helpers are only used by the platform implementations (and tests).
 #![cfg_attr(
@@ -53,8 +58,8 @@ pub struct Config {
     #[serde(default = "yes")]
     pub totalcpu: bool,
     /// Export `cpu_temperature_celsius` (needs coretemp(4) or amdtemp(4); on
-    /// Linux the coretemp or k10temp module, or a `cpu_thermal` zone; not
-    /// available on macOS).
+    /// Linux the coretemp or k10temp module, or a `cpu_thermal` zone; on
+    /// macOS Apple silicon).
     #[serde(default)]
     pub temperature: bool,
     /// Export `cpu_frequency_hertz` (needs cpufreq(4); on Linux cpufreq;
@@ -81,6 +86,26 @@ const LINUX_MODES: [&str; 8] = [
 /// CPU modes in `CPU_STATE_*` order (`mach/machine.h`).
 #[cfg(any(target_os = "macos", test))]
 const MACOS_MODES: [&str; 4] = ["user", "system", "idle", "nice"];
+
+/// The chip's sensors among macOS's temperature sensors, e.g. `PMU tdie7`.
+/// Others are `tdev` (the power chip's surroundings), `tcal` (a constant for
+/// calibration), the flash's and the battery's.
+#[cfg(any(target_os = "macos", test))]
+fn is_die_sensor(name: &str) -> bool {
+    name.starts_with("PMU") && name.contains(" tdie")
+}
+
+/// Hottest and average of the sensors with a plausible value.
+#[cfg(any(target_os = "macos", test))]
+fn hottest_and_average(celsius: impl IntoIterator<Item = f64>) -> Option<(f64, f64)> {
+    let valid: Vec<f64> = celsius
+        .into_iter()
+        // Sensors of powered down parts can read 0 or less.
+        .filter(|&t| t > 0.0 && t < 150.0)
+        .collect();
+    let hottest = valid.iter().copied().reduce(f64::max)?;
+    Some((hottest, valid.iter().sum::<f64>() / valid.len() as f64))
+}
 
 /// Ticks of one macOS CPU, accumulated from the kernel's 32-bit counters.
 #[cfg(any(target_os = "macos", test))]
@@ -759,9 +784,11 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use anyhow::{
+        Context,
         Result,
         bail,
     };
+    use metrics::gauge;
 
     use super::{
         Config,
@@ -769,10 +796,15 @@ mod macos {
         WideTicks,
         describe,
         export_modes,
+        hottest_and_average,
+        is_die_sensor,
     };
     use crate::{
         collector::Collector,
-        sys::macos::Host,
+        sys::macos::{
+            Host,
+            TemperatureSensors,
+        },
     };
 
     pub struct Cpu {
@@ -781,6 +813,11 @@ mod macos {
         percpu: bool,
         totalcpu: bool,
         cpus: Vec<WideTicks>,
+        temperature: Option<TemperatureSensors>,
+    }
+
+    fn read_temperature(sensors: &TemperatureSensors) -> Option<(f64, f64)> {
+        hottest_and_average(sensors.read().into_iter().map(|(_, celsius)| celsius))
     }
 
     #[expect(unsafe_code, reason = "sysconf(3) FFI")]
@@ -795,12 +832,19 @@ mod macos {
 
     impl Cpu {
         pub fn new(config: &Config) -> Result<Self> {
-            if config.temperature {
-                bail!("temperature = true is not supported on macOS");
-            }
             if config.frequency {
                 bail!("frequency = true is not supported on macOS");
             }
+            let temperature = if config.temperature {
+                let sensors =
+                    TemperatureSensors::new(is_die_sensor).context("temperature = true")?;
+                if read_temperature(&sensors).is_none() {
+                    bail!("temperature = true, but no temperature sensor of the chip was found");
+                }
+                Some(sensors)
+            } else {
+                None
+            };
             let host = Host::new();
             Ok(Self {
                 cpus: host.cpu_ticks()?.into_iter().map(WideTicks::new).collect(),
@@ -808,6 +852,7 @@ mod macos {
                 hz: clock_ticks()?,
                 percpu: config.percpu,
                 totalcpu: config.totalcpu,
+                temperature,
             })
         }
     }
@@ -852,6 +897,14 @@ mod macos {
                     &MACOS_MODES,
                     &sum.map(|t| t as f64 / self.hz),
                 );
+            }
+            // Last, so that a failure doesn't cost the CPU times.
+            if let Some(sensors) = &self.temperature {
+                let Some((hottest, average)) = read_temperature(sensors) else {
+                    bail!("no temperature sensor of the chip answered");
+                };
+                gauge!("cpu_temperature_celsius", "sensor" => "hottest").set(hottest);
+                gauge!("cpu_temperature_celsius", "sensor" => "average").set(average);
             }
             Ok(())
         }
@@ -1015,6 +1068,26 @@ btime 1791358996
             temperature_sensors(&both, &cpus),
             [("tctl", vec![0, 1, 2, 3])]
         );
+    }
+
+    #[test]
+    fn summarizes_die_sensors() {
+        // Names from an M6 (macOS 27.3).
+        assert!(is_die_sensor("PMU tdie7") && is_die_sensor("PMU2 tdie10"));
+        for other in [
+            "PMU tcal",
+            "PMU tdev1",
+            "NAND CH0 temp",
+            "gas gauge battery",
+        ] {
+            assert!(!is_die_sensor(other), "{other}");
+        }
+        assert_eq!(
+            hottest_and_average([30.0, 0.0, 40.0, -9.0]),
+            Some((40.0, 35.0))
+        );
+        assert_eq!(hottest_and_average([0.0, f64::NAN]), None);
+        assert_eq!(hottest_and_average([]), None);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::{
 };
 
 use core_foundation::{
+    array::CFArray,
     base::{
         CFType,
         TCFType,
@@ -34,6 +35,12 @@ use core_foundation::{
     string::{
         CFString,
         CFStringRef,
+    },
+    uuid::{
+        CFUUID,
+        CFUUIDBytes,
+        CFUUIDCreateFromUUIDBytes,
+        CFUUIDRef,
     },
 };
 use libc::{
@@ -86,6 +93,14 @@ unsafe extern "C" {
         allocator: *const c_void,
         options: u32,
     ) -> *const c_void;
+    fn IOCreatePlugInInterfaceForService(
+        service: mach_port_t,
+        plugin_type: CFUUIDRef,
+        interface_type: CFUUIDRef,
+        interface: *mut *mut *mut PlugInInterface,
+        score: *mut i32,
+    ) -> kern_return_t;
+    fn IODestroyPlugInInterface(interface: *mut *mut PlugInInterface) -> kern_return_t;
 }
 
 /// The Mach host port. Every `mach_host_self` call adds a reference to the
@@ -97,7 +112,7 @@ fn mach_result(what: &str, code: kern_return_t) -> io::Result<()> {
     if code == libc::KERN_SUCCESS {
         Ok(())
     } else {
-        Err(io::Error::other(format!("{what}: Mach error {code}")))
+        Err(io::Error::other(format!("{what}: Mach error {code:#x}")))
     }
 }
 
@@ -344,6 +359,15 @@ impl IoObject {
     /// Finds property `key` on this object or, depth first, below it in the
     /// service plane.
     fn search(&self, key: &str) -> Option<CFType> {
+        self.property(key, ITERATE_RECURSIVELY)
+    }
+
+    /// Property `key` of this object itself.
+    fn own_property(&self, key: &str) -> Option<CFType> {
+        self.property(key, 0)
+    }
+
+    fn property(&self, key: &str, options: u32) -> Option<CFType> {
         let key = CFString::new(key);
         // SAFETY: valid object, NUL-terminated plane name and live key.
         let value = unsafe {
@@ -352,7 +376,7 @@ impl IoObject {
                 c"IOService".as_ptr(),
                 key.as_concrete_TypeRef(),
                 kCFAllocatorDefault,
-                ITERATE_RECURSIVELY,
+                options,
             )
         };
         if value.is_null() {
@@ -368,6 +392,25 @@ impl Drop for IoObject {
         // SAFETY: we own one reference to the object.
         unsafe { IOObjectRelease(self.0) };
     }
+}
+
+/// Every registered service of a class (or a subclass of it).
+fn services(class: &CStr) -> io::Result<impl Iterator<Item = IoObject>> {
+    // SAFETY: the class name is NUL-terminated.
+    let matching = unsafe { IOServiceMatching(class.as_ptr()) };
+    if matching.is_null() {
+        return Err(io::Error::other("IOServiceMatching failed"));
+    }
+    let mut iterator = 0;
+    // SAFETY: consumes the reference to `matching`; port 0 is the default
+    // main port; `iterator` is valid for writes.
+    let code = unsafe { IOServiceGetMatchingServices(0, matching, &raw mut iterator) };
+    mach_result("IOServiceGetMatchingServices", code)?;
+    let iterator = IoObject::new(iterator);
+    Ok(std::iter::from_fn(move || {
+        // SAFETY: a valid iterator; each returned object is owned by us.
+        IoObject::new(unsafe { IOIteratorNext(iterator.as_ref()?.0) })
+    }))
 }
 
 /// One `IOBlockStorageDriver`: a physical disk or an attached disk image.
@@ -390,24 +433,8 @@ impl BlockDevice {
 
 /// Every block storage driver with a BSD disk, what iostat(8) reads.
 pub fn block_devices() -> io::Result<Vec<BlockDevice>> {
-    const CLASS: &CStr = c"IOBlockStorageDriver";
-    // SAFETY: the class name is NUL-terminated.
-    let matching = unsafe { IOServiceMatching(CLASS.as_ptr()) };
-    if matching.is_null() {
-        return Err(io::Error::other("IOServiceMatching failed"));
-    }
-    let mut iterator = 0;
-    // SAFETY: consumes the reference to `matching`; port 0 is the default
-    // main port; `iterator` is valid for writes.
-    let code = unsafe { IOServiceGetMatchingServices(0, matching, &raw mut iterator) };
-    mach_result("IOServiceGetMatchingServices", code)?;
-    let Some(iterator) = IoObject::new(iterator) else {
-        return Ok(Vec::new());
-    };
-
     let mut out = Vec::new();
-    // SAFETY: a valid iterator; each returned object is owned by us.
-    while let Some(driver) = IoObject::new(unsafe { IOIteratorNext(iterator.0) }) {
+    for driver in services(c"IOBlockStorageDriver")? {
         // The driver's first descendant with a BSD name is the IOMedia of
         // the whole disk. Drives without medium have none.
         let Some(name) = driver
@@ -447,8 +474,338 @@ pub fn block_devices() -> io::Result<Vec<BlockDevice>> {
     Ok(out)
 }
 
+/// The COM-style head of every plug-in interface (`IUNKNOWN_C_GUTS`).
+#[repr(C)]
+struct Unknown {
+    reserved: *mut c_void,
+    query_interface: unsafe extern "C" fn(*mut c_void, CFUUIDBytes, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "C" fn(*mut c_void) -> u32,
+    release: unsafe extern "C" fn(*mut c_void) -> u32,
+}
+
+/// `IOCFPlugInInterface` (`IOKit/IOCFPlugIn.h`), only the part used here.
+#[repr(C)]
+struct PlugInInterface {
+    unknown: Unknown,
+}
+
+/// `IONVMeSMARTInterface` (`IOKit/storage/nvme/NVMeSMARTLibExternal.h`)
+/// without the functions after the ones used here.
+#[repr(C)]
+struct NvmeSmartInterface {
+    unknown: Unknown,
+    version: u16,
+    revision: u16,
+    /// Fills an `NVMeSMARTData`: the 512-byte log page 02h.
+    smart_read_data: unsafe extern "C" fn(*mut c_void, *mut [u8; 512]) -> kern_return_t,
+    /// Fills a 4 KiB buffer; namespace 0 is the controller.
+    get_identify_data: unsafe extern "C" fn(*mut c_void, *mut [u8; 4096], u32) -> kern_return_t,
+}
+
+/// `kIONVMeSMARTUserClientTypeID`.
+const NVME_SMART_CLIENT: [u8; 16] = 0xaa0f_a6f9_c2d6_457f_b10b_59a1_3253_292f_u128.to_be_bytes();
+/// `kIONVMeSMARTInterfaceID`.
+const NVME_SMART_INTERFACE: [u8; 16] = 0xccd1_db19_fd9a_4daf_bf95_1245_4b23_0ab6_u128.to_be_bytes();
+/// `kIOCFPlugInInterfaceID`.
+const PLUG_IN_INTERFACE: [u8; 16] = 0xc244_e858_109c_11d4_91d4_0050_e4c6_426f_u128.to_be_bytes();
+
+fn uuid(b: [u8; 16]) -> CFUUIDBytes {
+    CFUUIDBytes {
+        byte0: b[0],
+        byte1: b[1],
+        byte2: b[2],
+        byte3: b[3],
+        byte4: b[4],
+        byte5: b[5],
+        byte6: b[6],
+        byte7: b[7],
+        byte8: b[8],
+        byte9: b[9],
+        byte10: b[10],
+        byte11: b[11],
+        byte12: b[12],
+        byte13: b[13],
+        byte14: b[14],
+        byte15: b[15],
+    }
+}
+
+fn cf_uuid(bytes: [u8; 16]) -> CFUUID {
+    // SAFETY: the default allocator; no other preconditions.
+    let object = unsafe { CFUUIDCreateFromUUIDBytes(kCFAllocatorDefault, uuid(bytes)) };
+    // SAFETY: a new object, which we own.
+    unsafe { CFUUID::wrap_under_create_rule(object) }
+}
+
+/// The disks that offer NVMe SMART data, by BSD name.
+fn nvme_smart_services() -> io::Result<impl Iterator<Item = (String, IoObject)>> {
+    Ok(services(c"IOBlockStorageDevice")?.filter_map(|device| {
+        device.own_property("NVMe SMART Capable")?;
+        let name = device.search("BSD Name")?.downcast::<CFString>()?;
+        Some((name.to_string(), device))
+    }))
+}
+
+/// BSD names (`disk0`) of the disks that offer NVMe SMART data.
+pub fn nvme_smart_disks() -> io::Result<Vec<String>> {
+    Ok(nvme_smart_services()?.map(|(name, _)| name).collect())
+}
+
+/// Apple's NVMe SMART library, opened for one disk. Works without root.
+pub struct NvmeSmart {
+    smart: ptr::NonNull<*mut NvmeSmartInterface>,
+    /// Owns the connection to the driver that `smart` uses.
+    _plugin: PlugIn,
+}
+
+/// A plug-in, destroyed on drop.
+struct PlugIn(ptr::NonNull<*mut PlugInInterface>);
+
+impl Drop for PlugIn {
+    fn drop(&mut self) {
+        // SAFETY: we own the plug-in and don't use it afterwards.
+        unsafe { IODestroyPlugInInterface(self.0.as_ptr()) };
+    }
+}
+
+// SAFETY: the interface isn't tied to the thread that created it, and is only
+// used through this one owner.
+unsafe impl Send for NvmeSmart {}
+
+/// The function table behind a plug-in interface pointer.
+///
+/// # Safety
+///
+/// `interface` must point to a live interface with the layout `T`.
+unsafe fn function_table<'a, T>(interface: *mut *mut T) -> &'a T {
+    // SAFETY: a live interface points to its function table.
+    let table = unsafe { *interface };
+    // SAFETY: the table lives as long as the interface.
+    unsafe { &*table }
+}
+
+impl NvmeSmart {
+    pub fn open(disk: &str) -> io::Result<Self> {
+        let (_, device) = nvme_smart_services()?
+            .find(|(name, _)| name == disk)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such NVMe disk"))?;
+        let client = cf_uuid(NVME_SMART_CLIENT);
+        let interface = cf_uuid(PLUG_IN_INTERFACE);
+        let mut plugin: *mut *mut PlugInInterface = ptr::null_mut();
+        let mut score = 0;
+        // SAFETY: valid service and UUIDs; the out pointers are valid for
+        // writes.
+        let code = unsafe {
+            IOCreatePlugInInterfaceForService(
+                device.0,
+                client.as_concrete_TypeRef(),
+                interface.as_concrete_TypeRef(),
+                &raw mut plugin,
+                &raw mut score,
+            )
+        };
+        mach_result("IOCreatePlugInInterfaceForService", code)?;
+        let plugin = PlugIn(
+            ptr::NonNull::new(plugin)
+                .ok_or_else(|| io::Error::other("the NVMe SMART plug-in has no interface"))?,
+        );
+        let mut smart: *mut c_void = ptr::null_mut();
+        // SAFETY: a live interface of this type.
+        let functions = unsafe { function_table(plugin.0.as_ptr()) };
+        // SAFETY: the first argument is always the interface itself; `smart`
+        // is valid for writes.
+        let result = unsafe {
+            (functions.unknown.query_interface)(
+                plugin.0.as_ptr().cast(),
+                uuid(NVME_SMART_INTERFACE),
+                &raw mut smart,
+            )
+        };
+        match ptr::NonNull::new(smart.cast()) {
+            Some(smart) if result == 0 => Ok(Self {
+                smart,
+                _plugin: plugin,
+            }),
+            _ => Err(io::Error::other(format!(
+                "no NVMe SMART interface (error {result:#x})"
+            ))),
+        }
+    }
+
+    /// IDENTIFY CONTROLLER data.
+    pub fn identify_controller(&self, buf: &mut [u8; 4096]) -> io::Result<()> {
+        let this = self.smart.as_ptr();
+        // SAFETY: a live interface of this type.
+        let functions = unsafe { function_table(this) };
+        // SAFETY: a live interface and a buffer of the size of the
+        // controller data structure.
+        let code = unsafe { (functions.get_identify_data)(this.cast(), buf, 0) };
+        mach_result("GetIdentifyData", code)
+    }
+
+    /// The SMART / Health Information log page.
+    pub fn health_log(&self, buf: &mut [u8; 512]) -> io::Result<()> {
+        let this = self.smart.as_ptr();
+        // SAFETY: a live interface of this type.
+        let functions = unsafe { function_table(this) };
+        // SAFETY: a live interface and a buffer of the size of the log page.
+        let code = unsafe { (functions.smart_read_data)(this.cast(), buf) };
+        mach_result("SMARTReadData", code)
+    }
+}
+
+impl Drop for NvmeSmart {
+    fn drop(&mut self) {
+        let this = self.smart.as_ptr();
+        // SAFETY: a live interface of this type.
+        let functions = unsafe { function_table(this) };
+        // SAFETY: we own one reference and don't use it afterwards.
+        unsafe { (functions.unknown.release)(this.cast()) };
+    }
+}
+
+/// The temperature sensors behind the private `IOHIDEventSystemClient`
+/// functions of `IOKit`. There is no public interface. The functions are looked
+/// up at run time, so that a release without them only breaks this.
+pub struct TemperatureSensors {
+    /// The services belong to it.
+    #[expect(dead_code, reason = "kept alive for the services")]
+    client: CFType,
+    sensors: Vec<(String, CFType)>,
+    copy_event: CopyEvent,
+    float_value: FloatValue,
+}
+
+type CopyEvent = unsafe extern "C" fn(*const c_void, i64, i32, i64) -> *const c_void;
+type FloatValue = unsafe extern "C" fn(*const c_void, i32) -> f64;
+
+// SAFETY: the services aren't tied to the thread that created them, and are
+// only used through this one owner.
+unsafe impl Send for TemperatureSensors {}
+
+fn private_symbol(name: &CStr) -> io::Result<ptr::NonNull<c_void>> {
+    // SAFETY: NUL-terminated name.
+    ptr::NonNull::new(unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("this macOS release has no {}", name.to_string_lossy()),
+        )
+    })
+}
+
+/// `kIOHIDEventTypeTemperature`.
+const HID_TEMPERATURE: i64 = 15;
+/// `IOHIDEventFieldBase(kIOHIDEventTypeTemperature)`: the value in Celsius.
+const HID_TEMPERATURE_LEVEL: i32 = 15 << 16;
+
+impl TemperatureSensors {
+    /// Finds the sensors whose name `wanted` accepts.
+    pub fn new(wanted: impl Fn(&str) -> bool) -> io::Result<Self> {
+        type Create = unsafe extern "C" fn(*const c_void) -> *const c_void;
+        type SetMatching = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
+        type CopyServices = unsafe extern "C" fn(*const c_void) -> *const c_void;
+        type CopyProperty = unsafe extern "C" fn(*const c_void, CFStringRef) -> *const c_void;
+
+        // SAFETY: the signatures IOKit has used since the functions
+        // appeared; none is in a public header.
+        let create: Create =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDEventSystemClientCreate")?) };
+        // SAFETY: as above.
+        let set_matching: SetMatching =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDEventSystemClientSetMatching")?) };
+        // SAFETY: as above.
+        let copy_services: CopyServices =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDEventSystemClientCopyServices")?) };
+        // SAFETY: as above.
+        let copy_property: CopyProperty =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDServiceClientCopyProperty")?) };
+        // SAFETY: as above.
+        let copy_event: CopyEvent =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDServiceClientCopyEvent")?) };
+        // SAFETY: as above.
+        let float_value: FloatValue =
+            unsafe { std::mem::transmute(private_symbol(c"IOHIDEventGetFloatValue")?) };
+
+        // SAFETY: a null allocator is the default one.
+        let client = unsafe { create(ptr::null()) };
+        if client.is_null() {
+            return Err(io::Error::other("IOHIDEventSystemClientCreate failed"));
+        }
+        // SAFETY: a new CF object, which we own.
+        let client = unsafe { CFType::wrap_under_create_rule(client) };
+        // Apple's vendor usage page, temperature sensor.
+        let matching = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::from_static_string("PrimaryUsagePage"),
+                CFNumber::from(0xff00_i32),
+            ),
+            (
+                CFString::from_static_string("PrimaryUsage"),
+                CFNumber::from(5_i32),
+            ),
+        ]);
+        // SAFETY: live client and dictionary.
+        unsafe { set_matching(client.as_CFTypeRef(), matching.as_CFTypeRef()) };
+        // SAFETY: live client.
+        let services = unsafe { copy_services(client.as_CFTypeRef()) };
+        let mut sensors = Vec::new();
+        if !services.is_null() {
+            // SAFETY: a CFArray of CF objects, which we own.
+            let services: CFArray<CFType> =
+                unsafe { CFArray::wrap_under_create_rule(services.cast()) };
+            let key = CFString::from_static_string("Product");
+            for service in &services {
+                // SAFETY: live service and key.
+                let name =
+                    unsafe { copy_property(service.as_CFTypeRef(), key.as_concrete_TypeRef()) };
+                if name.is_null() {
+                    continue;
+                }
+                // SAFETY: a CF object, which we own.
+                let name = unsafe { CFType::wrap_under_create_rule(name) };
+                let Some(name) = name.downcast::<CFString>().map(|n| n.to_string()) else {
+                    continue;
+                };
+                if wanted(&name) {
+                    sensors.push((name, service.clone()));
+                }
+            }
+        }
+        Ok(Self {
+            client,
+            sensors,
+            copy_event,
+            float_value,
+        })
+    }
+
+    /// Names and current values in degrees Celsius. Sensors that don't answer
+    /// are left out.
+    pub fn read(&self) -> Vec<(&str, f64)> {
+        self.sensors
+            .iter()
+            .filter_map(|(name, service)| {
+                // SAFETY: live service.
+                let event =
+                    unsafe { (self.copy_event)(service.as_CFTypeRef(), HID_TEMPERATURE, 0, 0) };
+                if event.is_null() {
+                    return None;
+                }
+                // SAFETY: a CF object, which we own.
+                let event = unsafe { CFType::wrap_under_create_rule(event) };
+                // SAFETY: a live temperature event has this field.
+                let value =
+                    unsafe { (self.float_value)(event.as_CFTypeRef(), HID_TEMPERATURE_LEVEL) };
+                Some((name.as_str(), value))
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use super::*;
 
     #[test]
@@ -458,6 +815,8 @@ mod tests {
         assert_eq!(size_of::<IfMediaReq>(), 44);
         assert_eq!(size_of::<libc::proc_fdinfo>(), 8);
         assert_eq!(size_of::<libc::proc_taskinfo>(), 96);
+        assert_eq!(offset_of!(NvmeSmartInterface, smart_read_data), 40);
+        assert_eq!(offset_of!(NvmeSmartInterface, get_identify_data), 48);
     }
 
     #[test]
@@ -477,6 +836,26 @@ mod tests {
             task_info(c_int::MAX).unwrap_err().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+
+    #[test]
+    #[ignore = "needs an NVMe disk"]
+    fn reads_nvme_smart_data() {
+        let disks = nvme_smart_disks().unwrap();
+        assert_ne!(disks.len(), 0);
+        for disk in disks {
+            let smart = NvmeSmart::open(&disk).unwrap();
+            // More than once: the connection has to stay open.
+            for _ in 0..2 {
+                let mut identify = [0; 4096];
+                smart.identify_controller(&mut identify).unwrap();
+                assert!(identify[24..64].iter().any(|&b| b > b' '), "model");
+                let mut page = [0; 512];
+                smart.health_log(&mut page).unwrap();
+                assert!(page[1..3] != [0, 0], "temperature");
+            }
+        }
+        assert!(NvmeSmart::open("nodisk").is_err());
     }
 
     #[test]

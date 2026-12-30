@@ -66,6 +66,8 @@
 //!   `mem_compressed_pages_total` and `mem_decompressed_pages_total` show
 //!   memory pressure; `mem_compressor_stored_bytes` is the uncompressed size of
 //!   what the compressor holds (in memory and in swap).
+//! * `mem_pressure_level` and `mem_pressure_free_ratio` are the kernel's own
+//!   verdict, what `memory_pressure(1)` and Activity Monitor's graph show.
 //! * There are no page daemon counters.
 
 use std::time::Duration;
@@ -744,6 +746,14 @@ mod macos {
             "mem_compressor_stored_bytes",
             "Uncompressed size of the memory held by the compressor, including swapped out data."
         );
+        describe_gauge!(
+            "mem_pressure_level",
+            "Memory pressure as the kernel sees it: 1 normal, 2 warning, 4 critical."
+        );
+        describe_gauge!(
+            "mem_pressure_free_ratio",
+            "Share of memory the kernel counts as available when it judges the pressure (0-1)."
+        );
         describe_counter!("mem_compressed_pages_total", "Pages compressed.");
         describe_counter!("mem_decompressed_pages_total", "Pages decompressed.");
     }
@@ -755,6 +765,10 @@ mod macos {
         physical: u64,
         managed: u64,
         free_target: Uint,
+        /// Undocumented, so not required.
+        pressure_level: Option<Uint>,
+        /// Percent.
+        pressure_free: Option<Uint>,
     }
 
     impl Mem {
@@ -771,6 +785,8 @@ mod macos {
                     .and_then(|usable| usable.read())
                     .unwrap_or(physical),
                 free_target: Uint::new("vm.vm_page_free_target")?,
+                pressure_level: Uint::new("kern.memorystatus_vm_pressure_level").ok(),
+                pressure_free: Uint::new("kern.memorystatus_level").ok(),
             })
         }
     }
@@ -807,6 +823,12 @@ mod macos {
             gauge!("mem_free_target_bytes").set(bytes(self.free_target.read()?));
             gauge!("mem_compressor_stored_bytes")
                 .set(bytes(vm.total_uncompressed_pages_in_compressor));
+            if let Some(level) = &self.pressure_level {
+                gauge!("mem_pressure_level").set(level.read()? as f64);
+            }
+            if let Some(percent) = &self.pressure_free {
+                gauge!("mem_pressure_free_ratio").set(percent.read()? as f64 / 100.0);
+            }
             counter!("mem_compressed_pages_total").absolute(vm.compressions);
             counter!("mem_decompressed_pages_total").absolute(vm.decompressions);
             Ok(())
