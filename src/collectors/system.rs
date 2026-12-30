@@ -10,6 +10,8 @@
 //! sysinfo(2)), `btime` in `/proc/stat` (whole seconds; setting the clock moves
 //! it), the online CPU count (`_SC_NPROCESSORS_ONLN`), and the utmp database
 //! like who(1). Systems that don't write utmp report no users.
+//!
+//! macOS sources: the same as on FreeBSD, with `hw.activecpu` as CPU count.
 
 use std::time::Duration;
 
@@ -25,8 +27,8 @@ pub struct Config {
 
 // Only called from the platform implementations.
 #[cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 pub fn describe() {
     describe_gauge!("system_load1", "1-minute load average.");
@@ -52,8 +54,10 @@ native_only!(System, "system");
 pub use freebsd::System;
 #[cfg(target_os = "linux")]
 pub use linux::System;
+#[cfg(target_os = "macos")]
+pub use macos::System;
 
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 mod common {
     use std::{
         collections::HashSet,
@@ -102,7 +106,7 @@ mod common {
         (sessions, names.len())
     }
 
-    /// Exports the load averages and users, shared by both platforms.
+    /// Exports the load averages and users, shared by all platforms.
     pub fn export_loads_and_users() -> Result<()> {
         let names = ["system_load1", "system_load5", "system_load15"];
         for (name, load) in names.into_iter().zip(load_averages()?) {
@@ -233,6 +237,63 @@ mod linux {
             export_loads_and_users()?;
             gauge!("system_boot_time_seconds").set(self.boot_time()? as f64);
             gauge!("system_cpus").set(online_cpus()? as f64);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Context,
+        Result,
+    };
+    use metrics::gauge;
+
+    use super::{
+        Config,
+        common::export_loads_and_users,
+        describe,
+    };
+    use crate::{
+        collector::Collector,
+        sys::{
+            macos::{
+                Mib,
+                Uint,
+            },
+            timeval_secs,
+        },
+    };
+
+    pub struct System {
+        boottime: Mib,
+        ncpu: Uint,
+    }
+
+    impl System {
+        pub fn new(_config: &Config) -> Result<Self> {
+            Ok(Self {
+                boottime: Mib::new("kern.boottime")?,
+                ncpu: Uint::new("hw.activecpu")?,
+            })
+        }
+    }
+
+    impl Collector for System {
+        fn name(&self) -> &'static str {
+            "system"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            export_loads_and_users()?;
+            let boot: libc::timeval = self.boottime.read().context("reading kern.boottime")?;
+            gauge!("system_boot_time_seconds").set(timeval_secs(boot));
+            gauge!("system_cpus").set(self.ncpu.read()? as f64);
             Ok(())
         }
     }

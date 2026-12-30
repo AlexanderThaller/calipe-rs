@@ -15,8 +15,8 @@
 
 // Used by the FreeBSD and Linux collectors (and tests).
 #![cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 
 use std::{

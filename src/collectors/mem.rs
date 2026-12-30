@@ -50,9 +50,27 @@
 //!   reclaim, where allocating processes stall to reclaim memory themselves,
 //!   has no FreeBSD counterpart: `mem_direct_reclaim_stalls_total` and
 //!   `mem_direct_reclaim_scanned_pages_total`.
+//!
+//! macOS (`host_statistics64(HOST_VM_INFO64)`, what `vm_stat(1)` reads):
+//!
+//! * `mem_bytes{state}` partitions the usable memory: `free`, `speculative`
+//!   (read ahead from disk, not used yet; `vm_stat`'s "free" excludes it too),
+//!   `active`, `inactive`, `throttled`, `wired`, `compressed` (physical memory
+//!   the compressor occupies) and `other` for the rest, normally 0.
+//! * `mem_managed_bytes` is `hw.memsize_usable`, `mem_physical_bytes`
+//!   `hw.memsize`; the difference is reserved at boot (firmware, GPU).
+//! * `mem_available_bytes` = free + file-backed + purgeable memory: what can be
+//!   reclaimed without compressing or swapping. That is the total minus
+//!   Activity Monitor's "Memory Used".
+//! * Instead of swapping right away, macOS compresses memory. The counters
+//!   `mem_compressed_pages_total` and `mem_decompressed_pages_total` show
+//!   memory pressure; `mem_compressor_stored_bytes` is the uncompressed size of
+//!   what the compressor holds (in memory and in swap).
+//! * There are no page daemon counters.
 
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
 use metrics::{
     describe_counter,
     describe_gauge,
@@ -66,8 +84,11 @@ pub struct Config {
     pub interval: Option<Duration>,
 }
 
+#[cfg(not(target_os = "macos"))]
 const LINUX: bool = cfg!(target_os = "linux");
 
+/// macOS has its own in [`macos`].
+#[cfg(not(target_os = "macos"))]
 #[cfg_attr(
     not(any(target_os = "freebsd", target_os = "linux")),
     expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
@@ -392,12 +413,61 @@ fn arc_sizes(text: &str) -> Option<(u64, u64)> {
     Some((size?, min?))
 }
 
+/// Page counts from macOS's `vm_statistics64`.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, Clone, Copy)]
+struct MacPages {
+    /// Includes the speculative pages.
+    free: u64,
+    speculative: u64,
+    active: u64,
+    inactive: u64,
+    throttled: u64,
+    wired: u64,
+    /// Occupied by the compressor.
+    compressed: u64,
+    /// Backed by files, on any queue (speculative included).
+    file_backed: u64,
+    purgeable: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacPages {
+    /// Disjoint uses of `managed` pages. `other` absorbs the rest, so the
+    /// values sum to `managed`.
+    fn states(&self, managed: u64) -> [(&'static str, u64); 8] {
+        let queued =
+            self.free + self.active + self.inactive + self.throttled + self.wired + self.compressed;
+        [
+            ("free", self.unused()),
+            ("speculative", self.speculative),
+            ("active", self.active),
+            ("inactive", self.inactive),
+            ("throttled", self.throttled),
+            ("wired", self.wired),
+            ("compressed", self.compressed),
+            ("other", managed.saturating_sub(queued)),
+        ]
+    }
+
+    /// Free pages without the speculative ones.
+    fn unused(&self) -> u64 {
+        self.free.saturating_sub(self.speculative)
+    }
+
+    fn available(&self) -> u64 {
+        self.unused() + self.file_backed + self.purgeable
+    }
+}
+
 native_only!(Mem, "mem");
 
 #[cfg(target_os = "freebsd")]
 pub use freebsd::Mem;
 #[cfg(target_os = "linux")]
 pub use linux::Mem;
+#[cfg(target_os = "macos")]
+pub use macos::Mem;
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
@@ -626,9 +696,149 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::Result;
+    use metrics::{
+        counter,
+        describe_counter,
+        describe_gauge,
+        gauge,
+    };
+
+    use super::{
+        Config,
+        MacPages,
+    };
+    use crate::{
+        collector::Collector,
+        sys::{
+            macos::{
+                Host,
+                Uint,
+            },
+            page_size,
+        },
+    };
+
+    fn describe() {
+        describe_gauge!(
+            "mem_bytes",
+            "Usable memory by page state; the states sum to mem_managed_bytes."
+        );
+        describe_gauge!(
+            "mem_managed_bytes",
+            "Memory managed by the VM system (hw.memsize_usable)."
+        );
+        describe_gauge!("mem_physical_bytes", "Installed memory (hw.memsize).");
+        describe_gauge!(
+            "mem_available_bytes",
+            "Estimate of memory available without compressing or swapping: free + file-backed + \
+             purgeable."
+        );
+        describe_gauge!(
+            "mem_free_target_bytes",
+            "Free memory the page daemon tries to maintain."
+        );
+        describe_gauge!(
+            "mem_compressor_stored_bytes",
+            "Uncompressed size of the memory held by the compressor, including swapped out data."
+        );
+        describe_counter!("mem_compressed_pages_total", "Pages compressed.");
+        describe_counter!("mem_decompressed_pages_total", "Pages decompressed.");
+    }
+
+    pub struct Mem {
+        host: Host,
+        page_size: u64,
+        /// Bytes; both are fixed at boot.
+        physical: u64,
+        managed: u64,
+        free_target: Uint,
+    }
+
+    impl Mem {
+        pub fn new(_config: &Config) -> Result<Self> {
+            let physical = Uint::new("hw.memsize")?.read()?;
+            let host = Host::new();
+            host.vm_statistics()?;
+            Ok(Self {
+                host,
+                page_size: page_size(),
+                physical,
+                // Not there on older releases.
+                managed: Uint::new("hw.memsize_usable")
+                    .and_then(|usable| usable.read())
+                    .unwrap_or(physical),
+                free_target: Uint::new("vm.vm_page_free_target")?,
+            })
+        }
+    }
+
+    impl Collector for Mem {
+        fn name(&self) -> &'static str {
+            "mem"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            let vm = self.host.vm_statistics()?;
+            let pages = MacPages {
+                free: vm.free_count.into(),
+                speculative: vm.speculative_count.into(),
+                active: vm.active_count.into(),
+                inactive: vm.inactive_count.into(),
+                throttled: vm.throttled_count.into(),
+                wired: vm.wire_count.into(),
+                compressed: vm.compressor_page_count.into(),
+                file_backed: vm.external_page_count.into(),
+                purgeable: vm.purgeable_count.into(),
+            };
+            let bytes = |pages: u64| (pages * self.page_size) as f64;
+            for (state, count) in pages.states(self.managed / self.page_size) {
+                gauge!("mem_bytes", "state" => state).set(bytes(count));
+            }
+            gauge!("mem_managed_bytes").set(self.managed as f64);
+            gauge!("mem_physical_bytes").set(self.physical as f64);
+            gauge!("mem_available_bytes").set(bytes(pages.available()));
+            gauge!("mem_free_target_bytes").set(bytes(self.free_target.read()?));
+            gauge!("mem_compressor_stored_bytes")
+                .set(bytes(vm.total_uncompressed_pages_in_compressor));
+            counter!("mem_compressed_pages_total").absolute(vm.compressions);
+            counter!("mem_decompressed_pages_total").absolute(vm.decompressions);
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_states_partition_managed_memory() {
+        // From vm_stat on a 24 GB Mac mini (M-series).
+        let pages = MacPages {
+            free: 47_216,
+            speculative: 14_690,
+            active: 522_024,
+            inactive: 605_433,
+            throttled: 0,
+            wired: 227_787,
+            compressed: 132_815,
+            file_backed: 614_936,
+            purgeable: 3_020,
+        };
+        let managed = 25_153_945_600 / 16_384;
+        let states = pages.states(managed);
+        assert_eq!(states[0], ("free", 32_526), "as vm_stat prints it");
+        assert_eq!(states.iter().map(|(_, n)| n).sum::<u64>(), managed);
+        assert_eq!(states[7], ("other", 0));
+        assert_eq!(pages.available(), 32_526 + 614_936 + 3_020);
+    }
 
     fn snapshot() -> Snapshot {
         // Numbers from the FreeBSD 15.1 test VM.

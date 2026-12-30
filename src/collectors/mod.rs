@@ -1,22 +1,23 @@
-/// Defines a stand-in for a FreeBSD-only collector on other platforms whose
-/// constructor fails, so enabling it there is a startup error.
-macro_rules! freebsd_only {
-    ($ty:ident, $name:literal) => {
-        #[cfg(not(target_os = "freebsd"))]
+/// Defines a stand-in for a collector on platforms that don't implement it
+/// (`$cfg`) whose constructor fails, so enabling it there is a startup error.
+macro_rules! stub {
+    ($cfg:meta, $ty:ident, $name:literal, $platforms:literal) => {
+        #[cfg($cfg)]
         pub struct $ty;
 
-        #[cfg(not(target_os = "freebsd"))]
+        #[cfg($cfg)]
         impl $ty {
             pub fn new(_config: &Config) -> anyhow::Result<Self> {
                 anyhow::bail!(concat!(
                     "the ",
                     $name,
-                    " input is only supported on FreeBSD"
+                    " input is only supported on ",
+                    $platforms
                 ))
             }
         }
 
-        #[cfg(not(target_os = "freebsd"))]
+        #[cfg($cfg)]
         impl $crate::collector::Collector for $ty {
             fn name(&self) -> &'static str {
                 $name
@@ -29,35 +30,38 @@ macro_rules! freebsd_only {
     };
 }
 
-/// Defines a stand-in for a collector implemented on FreeBSD and Linux whose
-/// constructor fails on other platforms, so enabling it there is a startup
-/// error.
+/// [`stub`] for a collector implemented on FreeBSD only.
+macro_rules! freebsd_only {
+    ($ty:ident, $name:literal) => {
+        stub!(not(target_os = "freebsd"), $ty, $name, "FreeBSD");
+    };
+}
+
+/// [`stub`] for a collector implemented on FreeBSD and Linux.
+macro_rules! freebsd_linux_only {
+    ($ty:ident, $name:literal) => {
+        stub!(
+            not(any(target_os = "freebsd", target_os = "linux")),
+            $ty,
+            $name,
+            "FreeBSD and Linux"
+        );
+    };
+}
+
+/// [`stub`] for a collector implemented on FreeBSD, Linux and macOS.
 macro_rules! native_only {
     ($ty:ident, $name:literal) => {
-        #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
-        pub struct $ty;
-
-        #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
-        impl $ty {
-            pub fn new(_config: &Config) -> anyhow::Result<Self> {
-                anyhow::bail!(concat!(
-                    "the ",
-                    $name,
-                    " input is only supported on FreeBSD and Linux"
-                ))
-            }
-        }
-
-        #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
-        impl $crate::collector::Collector for $ty {
-            fn name(&self) -> &'static str {
-                $name
-            }
-
-            async fn collect(&mut self) -> anyhow::Result<()> {
-                unreachable!("constructor always fails on this platform")
-            }
-        }
+        stub!(
+            not(any(
+                target_os = "freebsd",
+                target_os = "linux",
+                target_os = "macos"
+            )),
+            $ty,
+            $name,
+            "FreeBSD, Linux and macOS"
+        );
     };
 }
 

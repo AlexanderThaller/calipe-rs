@@ -13,11 +13,18 @@
 //! hwmon: coretemp's `Core N` sensor for the CPUs of that core, or k10temp's
 //! `Tdie` (`Tctl` if there is no `Tdie`) for every CPU of the package.
 //! Frequencies come from `cpuN/cpufreq/scaling_cur_freq`.
+//!
+//! macOS source: `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, ticks per CPU
+//! in the modes user, system, idle and nice (interrupt time is part of system).
+//! The kernel's counters are 32 bits wide: a CPU's wrap after 497 days, their
+//! sum (`HOST_CPU_LOAD_INFO`) after 31 days on 16 CPUs. So the total is summed
+//! here from per-CPU counters that are accumulated across wraps. macOS has no
+//! public interface for temperatures and current frequencies.
 
 // The helpers are only used by the platform implementations (and tests).
 #![cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 
 use std::time::Duration;
@@ -44,10 +51,11 @@ pub struct Config {
     #[serde(default = "yes")]
     pub totalcpu: bool,
     /// Export `cpu_temperature_celsius` (needs coretemp(4) or amdtemp(4); on
-    /// Linux the coretemp or k10temp module).
+    /// Linux the coretemp or k10temp module; not available on macOS).
     #[serde(default)]
     pub temperature: bool,
-    /// Export `cpu_frequency_hertz` (needs cpufreq(4); on Linux cpufreq).
+    /// Export `cpu_frequency_hertz` (needs cpufreq(4); on Linux cpufreq;
+    /// not available on macOS).
     #[serde(default)]
     pub frequency: bool,
 }
@@ -66,6 +74,40 @@ const MODES: [&str; 5] = ["user", "nice", "system", "interrupt", "idle"];
 const LINUX_MODES: [&str; 8] = [
     "user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal",
 ];
+
+/// CPU modes in `CPU_STATE_*` order (`mach/machine.h`).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MODES: [&str; 4] = ["user", "system", "idle", "nice"];
+
+/// Ticks of one macOS CPU, accumulated from the kernel's 32-bit counters.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WideTicks {
+    last: [u32; MACOS_MODES.len()],
+    total: [u64; MACOS_MODES.len()],
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WideTicks {
+    fn new(ticks: [u32; MACOS_MODES.len()]) -> Self {
+        Self {
+            last: ticks,
+            total: ticks.map(u64::from),
+        }
+    }
+
+    fn advance(&mut self, now: [u32; MACOS_MODES.len()]) {
+        for ((last, total), now) in self.last.iter_mut().zip(&mut self.total).zip(now) {
+            let delta = now.wrapping_sub(*last);
+            // More than half the range is a counter that went back a little,
+            // not one that ran for 248 days between two collections.
+            if delta <= u32::MAX / 2 {
+                *total += u64::from(delta);
+                *last = now;
+            }
+        }
+    }
+}
 
 pub fn describe() {
     describe_gauge!(
@@ -249,6 +291,8 @@ fn temperature_sensors<P: Clone>(hwmons: &[Hwmon<P>], cpus: &[Topology]) -> Vec<
 pub use freebsd::Cpu;
 #[cfg(target_os = "linux")]
 pub use linux::Cpu;
+#[cfg(target_os = "macos")]
+pub use macos::Cpu;
 
 native_only!(Cpu, "cpu");
 
@@ -687,9 +731,123 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Result,
+        bail,
+    };
+
+    use super::{
+        Config,
+        MACOS_MODES,
+        WideTicks,
+        describe,
+        export_modes,
+    };
+    use crate::{
+        collector::Collector,
+        sys::macos::Host,
+    };
+
+    pub struct Cpu {
+        host: Host,
+        hz: f64,
+        percpu: bool,
+        totalcpu: bool,
+        cpus: Vec<WideTicks>,
+    }
+
+    #[expect(unsafe_code, reason = "sysconf(3) FFI")]
+    fn clock_ticks() -> Result<f64> {
+        // SAFETY: sysconf has no preconditions.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks <= 0 {
+            bail!("sysconf(_SC_CLK_TCK) failed");
+        }
+        Ok(ticks as f64)
+    }
+
+    impl Cpu {
+        pub fn new(config: &Config) -> Result<Self> {
+            if config.temperature {
+                bail!("temperature = true is not supported on macOS");
+            }
+            if config.frequency {
+                bail!("frequency = true is not supported on macOS");
+            }
+            let host = Host::new();
+            Ok(Self {
+                cpus: host.cpu_ticks()?.into_iter().map(WideTicks::new).collect(),
+                host,
+                hz: clock_ticks()?,
+                percpu: config.percpu,
+                totalcpu: config.totalcpu,
+            })
+        }
+    }
+
+    impl Collector for Cpu {
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            let ticks = self.host.cpu_ticks()?;
+            if ticks.len() != self.cpus.len() {
+                bail!(
+                    "host_processor_info returned {} CPUs, {} at startup",
+                    ticks.len(),
+                    self.cpus.len()
+                );
+            }
+            let mut sum = [0u64; MACOS_MODES.len()];
+            for (i, (cpu, now)) in self.cpus.iter_mut().zip(ticks).enumerate() {
+                cpu.advance(now);
+                for (sum, total) in sum.iter_mut().zip(cpu.total) {
+                    *sum += total;
+                }
+                if self.percpu {
+                    export_modes(
+                        "cpu_seconds_total",
+                        Some(&i.to_string()),
+                        &MACOS_MODES,
+                        &cpu.total.map(|t| t as f64 / self.hz),
+                    );
+                }
+            }
+            if self.totalcpu {
+                export_modes(
+                    "cpu_all_seconds_total",
+                    None,
+                    &MACOS_MODES,
+                    &sum.map(|t| t as f64 / self.hz),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widens_32_bit_ticks() {
+        let mut cpu = WideTicks::new([10, 20, u32::MAX - 5, 0]);
+        cpu.advance([15, 20, 4, 1]);
+        assert_eq!(cpu.total, [15, 20, u64::from(u32::MAX) + 5, 1]);
+        // A counter that goes back a little is not a wrap.
+        cpu.advance([14, 20, 4, 1]);
+        assert_eq!(cpu.total[0], 15);
+        cpu.advance([16, 20, 4, 1]);
+        assert_eq!(cpu.total[0], 16);
+    }
 
     #[test]
     fn converts_ticks_per_cpu() {

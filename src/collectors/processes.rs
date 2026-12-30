@@ -29,11 +29,24 @@
 //! (R), `sleeping` (S), `disk_sleep` (D, uninterruptible), `idle` (I, idle
 //! kernel threads; not FreeBSD's "asleep for more than 20 s"), `stopped` (T),
 //! `tracing_stop` (t), `zombie` (Z), `dead` (X) and `parked` (P).
+//!
+//! macOS: one `kern.proc.all` read per interval lists the processes, then
+//! `PROC_PIDTASKINFO` gives each one's CPU times, memory, threads, faults and
+//! context switches. Without root the kernel refuses that for other users'
+//! processes: they count as state `unknown`, there is no `processes_threads`,
+//! and procstat counts them in `procstat_lookup_pids` but has no other series
+//! for them. The kernel's own state is "runnable" for every live process, so
+//! `running` means a thread is on a CPU or waiting for one, `sleeping` that
+//! none is; `stopped` and `zombie` are the kernel's. Names are cut to 16
+//! characters (`MAXCOMLEN`) and restored from the executable's path.
+//! `procstat_context_switches_total` has no `type` label (macOS doesn't tell
+//! them apart); it and the page faults stop at 2^31 - 1, where the kernel caps
+//! them.
 
 // The helpers are only used by the platform implementations (and tests).
 #![cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 
 use std::{
@@ -84,7 +97,12 @@ pub struct ProcstatConfig {
 }
 
 pub fn describe() {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    describe_gauge!(
+        "processes",
+        "Processes by state (running = has a runnable thread, unknown = no access without root)."
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     describe_gauge!(
         "processes",
         "Processes by state, as in ps(1) (idle = sleeping for more than 20s)."
@@ -111,7 +129,9 @@ pub fn describe() {
         "procstat_start_time_seconds",
         "Unix time the (oldest) process started."
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    describe_counter!("procstat_context_switches_total", "Context switches.");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     describe_counter!(
         "procstat_context_switches_total",
         "Voluntary and involuntary context switches."
@@ -121,7 +141,12 @@ pub fn describe() {
         "procstat_context_switches_total",
         "Voluntary and nonvoluntary context switches."
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    describe_counter!(
+        "procstat_block_io_bytes_total",
+        "Bytes read from and written to storage (proc_pid_rusage)."
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     describe_counter!(
         "procstat_block_io_total",
         "Block input/output operations (filesystem reads/writes)."
@@ -218,9 +243,12 @@ pub fn linux_state(c: char) -> Option<usize> {
 }
 
 /// Length at which the kernel cuts process names: `COMMLEN` from
-/// `sys/param.h` on FreeBSD, `TASK_COMM_LEN - 1` on Linux.
-#[cfg(not(target_os = "linux"))]
+/// `sys/param.h` on FreeBSD, `TASK_COMM_LEN - 1` on Linux, `MAXCOMLEN` on
+/// macOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const COMMLEN: usize = 19;
+#[cfg(target_os = "macos")]
+pub const COMMLEN: usize = 16;
 #[cfg(target_os = "linux")]
 pub const COMMLEN: usize = 15;
 
@@ -252,10 +280,13 @@ pub struct Proc {
     pub cpu_user: f64,
     pub cpu_system: f64,
     pub counters: [u64; COUNTERS.len()],
+    /// The OS doesn't let us read this process's usage (macOS without root).
+    /// It is counted, but not exported.
+    pub restricted: bool,
 }
 
 /// Integer counters per process: (metric, label name, label value).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const COUNTERS: [(&str, &str, &str); 6] = [
     ("procstat_context_switches_total", "type", "voluntary"),
     ("procstat_context_switches_total", "type", "involuntary"),
@@ -271,6 +302,17 @@ pub const COUNTERS: [(&str, &str, &str); 6] = [
 pub const COUNTERS: [(&str, &str, &str); 6] = [
     ("procstat_context_switches_total", "type", "voluntary"),
     ("procstat_context_switches_total", "type", "nonvoluntary"),
+    ("procstat_block_io_bytes_total", "op", "read"),
+    ("procstat_block_io_bytes_total", "op", "write"),
+    ("procstat_page_faults_total", "type", "major"),
+    ("procstat_page_faults_total", "type", "minor"),
+];
+
+/// Integer counters per process: (metric, label name, label value). The label
+/// is empty for metrics without one.
+#[cfg(target_os = "macos")]
+pub const COUNTERS: [(&str, &str, &str); 5] = [
+    ("procstat_context_switches_total", "", ""),
     ("procstat_block_io_bytes_total", "op", "read"),
     ("procstat_block_io_bytes_total", "op", "write"),
     ("procstat_page_faults_total", "type", "major"),
@@ -555,11 +597,12 @@ impl Procstat {
         for query in &queries {
             let mut matched: Vec<Proc> =
                 procs.iter().filter(|p| query.matches(p)).cloned().collect();
+            gauge!("procstat_lookup_pids", "query" => query.label.clone())
+                .set(matched.len() as f64);
+            matched.retain(|p| !p.restricted);
             for p in &mut matched {
                 enrich(p);
             }
-            gauge!("procstat_lookup_pids", "query" => query.label.clone())
-                .set(matched.len() as f64);
             if query.tag_pid {
                 self.export_per_pid(&query.label, &matched);
             } else {
@@ -671,6 +714,7 @@ impl Gauges {
     }
 }
 
+/// `labels` plus `key`, unless that is empty.
 fn with_label(
     labels: &[(&'static str, String)],
     key: &'static str,
@@ -679,7 +723,7 @@ fn with_label(
     labels
         .iter()
         .cloned()
-        .chain([(key, value.to_owned())])
+        .chain((!key.is_empty()).then(|| (key, value.to_owned())))
         .collect()
 }
 
@@ -857,17 +901,110 @@ pub fn join_cmdline(raw: &[u8]) -> Option<String> {
     (!args.is_empty()).then(|| args.join(" "))
 }
 
-#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
-pub struct Processes;
+/// Process states on macOS, see the module documentation.
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_STATES: [&str; 5] = ["running", "sleeping", "stopped", "zombie", "unknown"];
 
-#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
-impl Processes {
-    pub fn new(_states: bool, _procstat: &[ProcstatConfig]) -> Result<Self> {
-        bail!("the processes and procstat inputs are only supported on FreeBSD and Linux")
+/// Index into [`MACOS_STATES`] from the kernel's `p_stat` and the number of
+/// runnable threads (`None` without access).
+#[cfg(any(target_os = "macos", test))]
+pub fn macos_state(stat: u8, running_threads: Option<i32>) -> usize {
+    const SSTOP: u8 = 4;
+    const SZOMB: u8 = 5;
+    match (stat, running_threads) {
+        (SSTOP, _) => 2,
+        (SZOMB, _) => 3,
+        (_, Some(n)) if n > 0 => 0,
+        (_, Some(_)) => 1,
+        (_, None) => 4,
     }
 }
 
-#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+/// What we need of macOS's `struct kinfo_proc` (`sys/sysctl.h`).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacProc {
+    pub pid: i32,
+    pub stat: u8,
+    /// Effective user ID.
+    pub uid: u32,
+    pub comm: String,
+    /// Unix time.
+    pub start_time: f64,
+}
+
+/// `sizeof (struct kinfo_proc)` on macOS (LP64).
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_KINFO_SIZE: usize = 648;
+
+/// Parses `kern.proc.all`.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_macos_table(buf: &[u8]) -> Result<Vec<MacProc>> {
+    /// Offsets of `kp_proc.p_starttime`, `p_stat`, `p_pid`, `p_comm` and
+    /// `kp_eproc.e_ucred.cr_uid`.
+    const START: usize = 0;
+    const STAT: usize = 36;
+    const PID: usize = 40;
+    const COMM: usize = 243;
+    const UID: usize = 420;
+    let (records, rest) = buf.as_chunks::<MACOS_KINFO_SIZE>();
+    if !rest.is_empty() {
+        bail!(
+            "kern.proc.all returned {} bytes, not a multiple of {MACOS_KINFO_SIZE}",
+            buf.len()
+        );
+    }
+    Ok(records
+        .iter()
+        .map(|r| {
+            let word = |at: usize| [r[at], r[at + 1], r[at + 2], r[at + 3]];
+            let secs = i64::from_ne_bytes(std::array::from_fn(|i| r[START + i]));
+            let usecs = i32::from_ne_bytes(word(START + 8));
+            // p_comm has MAXCOMLEN + 1 bytes.
+            let comm = &r[COMM..=COMM + 16];
+            let len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+            MacProc {
+                pid: i32::from_ne_bytes(word(PID)),
+                stat: r[STAT],
+                uid: u32::from_ne_bytes(word(UID)),
+                comm: String::from_utf8_lossy(&comm[..len]).into_owned(),
+                start_time: secs as f64 + f64::from(usecs) / 1e6,
+            }
+        })
+        .collect())
+}
+
+/// The arguments in macOS's `KERN_PROCARGS2` (`int argc`, the executable's
+/// path, NUL padding, the arguments, then the environment) joined by spaces,
+/// empty ones dropped as on FreeBSD; `None` if there are none.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_procargs(buf: &[u8]) -> Option<String> {
+    let (count, rest) = buf.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    let rest = &rest[path_end..];
+    let args_start = rest.iter().position(|&b| b != 0)?;
+    // Stop after `argc` strings: the environment may hold secrets.
+    let args: Vec<_> = rest[args_start..]
+        .split(|&b| b == 0)
+        .take(count)
+        .filter(|a| !a.is_empty())
+        .map(String::from_utf8_lossy)
+        .collect();
+    (!args.is_empty()).then(|| args.join(" "))
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")))]
+pub struct Processes;
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")))]
+impl Processes {
+    pub fn new(_states: bool, _procstat: &[ProcstatConfig]) -> Result<Self> {
+        bail!("the processes and procstat inputs are only supported on FreeBSD, Linux and macOS")
+    }
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")))]
 impl crate::collector::Collector for Processes {
     fn name(&self) -> &'static str {
         "processes"
@@ -1048,6 +1185,7 @@ mod freebsd {
                         count(ru.ru_majflt),
                         count(ru.ru_minflt),
                     ],
+                    restricted: false,
                 });
             }
             procs
@@ -1254,6 +1392,7 @@ mod linux {
                     cpu_user: stat.utime as f64 / ticks,
                     cpu_system: stat.stime as f64 / ticks,
                     counters: [0, 0, 0, 0, stat.majflt, stat.minflt],
+                    restricted: false,
                 };
                 let kernel = stat.flags & PF_KTHREAD != 0;
                 let truncated = p.name.len() >= COMMLEN;
@@ -1290,9 +1429,237 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub use macos::Processes;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Context,
+        Result,
+    };
+    use metrics::gauge;
+
+    use super::{
+        COMMLEN,
+        COUNTERS,
+        MACOS_STATES,
+        MacProc,
+        Proc,
+        Procstat,
+        ProcstatConfig,
+        describe,
+        full_name,
+        macos_state,
+        parse_macos_table,
+        parse_procargs,
+    };
+    use crate::{
+        collector::Collector,
+        sys::macos::{
+            Mib,
+            Uint,
+            disk_io,
+            executable_path,
+            mach_tick_seconds,
+            open_fds,
+            task_info,
+        },
+    };
+
+    pub struct Processes {
+        states: bool,
+        procstat: Procstat,
+        /// Unit of the CPU times in seconds.
+        tick: f64,
+        /// `kern.argmax`, the most `KERN_PROCARGS2` can return.
+        argmax: usize,
+        buf: Vec<u8>,
+        args_buf: Vec<u8>,
+    }
+
+    impl Processes {
+        pub fn new(states: bool, procstat: &[ProcstatConfig]) -> Result<Self> {
+            Ok(Self {
+                states,
+                procstat: Procstat::new(procstat)?,
+                tick: mach_tick_seconds()?,
+                argmax: usize::try_from(Uint::new("kern.argmax")?.read()?)?,
+                buf: Vec::new(),
+                args_buf: Vec::new(),
+            })
+        }
+
+        fn read_table(&mut self) -> Result<Vec<MacProc>> {
+            Mib::from_raw(&[libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL])
+                .read_into(&mut self.buf)
+                .context("reading kern.proc.all")?;
+            parse_macos_table(&self.buf)
+        }
+
+        /// argv joined by spaces, or `None` (kernel, exited, no access).
+        fn cmdline(&mut self, pid: i32) -> Option<String> {
+            // This sysctl can't report its size, and a buffer that is too
+            // small gets the end of the arguments instead of the start.
+            self.args_buf.resize(self.argmax, 0);
+            let n = Mib::from_raw(&[libc::CTL_KERN, libc::KERN_PROCARGS2, pid])
+                .read_prefix(&mut self.args_buf)
+                .ok()?;
+            parse_procargs(self.args_buf.get(..n)?)
+        }
+
+        /// Builds the procstat view of a process; `info` is `None` without
+        /// access to it.
+        fn snapshot(&mut self, kp: &MacProc, info: Option<&libc::proc_taskinfo>) -> Proc {
+            let path = (kp.comm.len() >= COMMLEN)
+                .then(|| executable_path(kp.pid))
+                .flatten();
+            let mut p = Proc {
+                pid: kp.pid,
+                name: full_name(&kp.comm, path.as_deref()).to_owned(),
+                cmdline: if self.procstat.needs_cmdline() {
+                    self.cmdline(kp.pid)
+                } else {
+                    None
+                },
+                user: self.procstat.user_name(kp.uid),
+                start_time: kp.start_time,
+                restricted: info.is_none(),
+                ..Proc::default()
+            };
+            if let Some(info) = info {
+                let count = |v: i32| u64::try_from(v).unwrap_or(0);
+                p.threads = u32::try_from(info.pti_threadnum).unwrap_or(0);
+                p.rss_bytes = info.pti_resident_size;
+                p.virtual_bytes = info.pti_virtual_size;
+                p.cpu_user = info.pti_total_user as f64 * self.tick;
+                p.cpu_system = info.pti_total_system as f64 * self.tick;
+                let major = count(info.pti_pageins);
+                // Storage I/O is filled in for matched processes only.
+                let counters: [u64; COUNTERS.len()] = [
+                    count(info.pti_csw),
+                    0,
+                    0,
+                    major,
+                    count(info.pti_faults).saturating_sub(major),
+                ];
+                p.counters = counters;
+            }
+            p
+        }
+    }
+
+    impl Collector for Processes {
+        fn name(&self) -> &'static str {
+            "processes"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            const SZOMB: u8 = 5;
+            let want_procs = !self.procstat.is_empty();
+            let mut counts = [0u64; MACOS_STATES.len()];
+            // `None` once a process's threads are unknown.
+            let mut threads = Some(0u64);
+            let mut procs = Vec::new();
+            for kp in self.read_table()? {
+                let info = match task_info(kp.pid) {
+                    Ok(info) => Some(info),
+                    // Zombies have no task any more.
+                    Err(_) if kp.stat == SZOMB => None,
+                    // Exited since the listing.
+                    Err(err) if err.raw_os_error() == Some(libc::ESRCH) => continue,
+                    Err(_) => {
+                        threads = None;
+                        None
+                    }
+                };
+                counts[macos_state(kp.stat, info.map(|i| i.pti_numrunning))] += 1;
+                if let (Some(threads), Some(info)) = (&mut threads, &info) {
+                    *threads += u64::try_from(info.pti_threadnum).unwrap_or(0);
+                }
+                if want_procs {
+                    procs.push(self.snapshot(&kp, info.as_ref()));
+                }
+            }
+            if self.states {
+                for (state, count) in MACOS_STATES.iter().zip(counts) {
+                    gauge!("processes", "state" => *state).set(count as f64);
+                }
+                if let Some(threads) = threads {
+                    gauge!("processes_threads").set(threads as f64);
+                }
+            }
+            if want_procs {
+                self.procstat.export(&procs, |p| {
+                    p.open_fds = open_fds(p.pid);
+                    if let Some((read, write)) = disk_io(p.pid) {
+                        p.counters[1] = read;
+                        p.counters[2] = write;
+                    }
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_macos_states() {
+        let name = |stat, running| MACOS_STATES[macos_state(stat, running)];
+        assert_eq!(name(2, Some(1)), "running");
+        assert_eq!(name(2, Some(0)), "sleeping");
+        assert_eq!(name(4, Some(0)), "stopped");
+        assert_eq!(name(5, None), "zombie");
+        assert_eq!(name(2, None), "unknown");
+    }
+
+    #[test]
+    fn parses_macos_process_table() {
+        let mut r = vec![0u8; MACOS_KINFO_SIZE];
+        r[..8].copy_from_slice(&1_798_469_092i64.to_ne_bytes());
+        r[8..12].copy_from_slice(&500_000i32.to_ne_bytes());
+        r[36] = 2;
+        r[40..44].copy_from_slice(&321i32.to_ne_bytes());
+        r[243..259].copy_from_slice(b"com.apple.WebKit");
+        r[420..424].copy_from_slice(&501u32.to_ne_bytes());
+        assert_eq!(
+            parse_macos_table(&r).unwrap(),
+            [MacProc {
+                pid: 321,
+                stat: 2,
+                uid: 501,
+                comm: "com.apple.WebKit".into(),
+                start_time: 1_798_469_092.5,
+            }]
+        );
+        assert!(parse_macos_table(&r[..640]).is_err(), "layout change");
+    }
+
+    #[test]
+    fn parses_macos_arguments() {
+        let args = |argc: i32, rest: &[u8]| [&argc.to_ne_bytes()[..], rest].concat();
+        let buf = args(
+            3,
+            b"/usr/bin/python3\0\0\0\0python3\0-m\0http.server\0SECRET=x\0",
+        );
+        assert_eq!(
+            parse_procargs(&buf).as_deref(),
+            Some("python3 -m http.server"),
+            "no environment"
+        );
+        let buf = args(3, b"/bin/sh\0\0sh\0\0-x\0HOME=/\0");
+        assert_eq!(parse_procargs(&buf).as_deref(), Some("sh -x"));
+        assert_eq!(parse_procargs(&args(0, b"/bin/x\0\0HOME=/\0")), None);
+        assert_eq!(parse_procargs(&[1, 0]), None);
+    }
 
     #[test]
     fn maps_states_like_ps() {

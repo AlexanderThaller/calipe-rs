@@ -22,6 +22,12 @@
 //! `/proc/net/sockstat` plus `UDP6: inuse` from `/proc/net/sockstat6`
 //! (kernel-maintained counts of bound UDP sockets). Both cover the network
 //! namespace calipers runs in.
+//!
+//! macOS sources: `net.inet.{tcp,udp}.pcbcount` for the number of sockets, and
+//! `net.inet.tcp.pcblist64` (one `struct xtcpcb64` per TCP socket) counted by
+//! state. The kernel leaves the sockets out of the list for unprivileged
+//! processes (netstat(1) prints none either); then there is no
+//! `netstat_tcp_connections`, only `netstat_tcp_sockets`.
 
 // The FreeBSD helpers are only used by the FreeBSD implementation (and
 // tests).
@@ -80,12 +86,58 @@ pub fn xinpgen_count(header: &[u8]) -> Result<u32, String> {
     Ok(u32::from_ne_bytes(header[8..12].try_into().expect("4")))
 }
 
+/// `sizeof (struct xtcpcb64)` on macOS (4-byte packed).
+#[cfg(any(target_os = "macos", test))]
+const XTCPCB64_SIZE: usize = 472;
+/// `offsetof (struct xtcpcb64, t_state)`.
+#[cfg(any(target_os = "macos", test))]
+const XTCPCB64_STATE: usize = 292;
+/// `sizeof (struct xinpgen)` on macOS: the list's header and trailer.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_XINPGEN_SIZE: usize = 24;
+
+/// Counts the records of macOS's `net.inet.tcp.pcblist64` by state. `None` if
+/// the header announces sockets but the kernel withheld them.
+#[cfg(any(target_os = "macos", test))]
+fn count_pcblist(buf: &[u8]) -> Result<Option<[u64; TCP_STATES.len()]>, String> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+    };
+    // xinpgen: u32 xig_len, u32 xig_count, two generation counters.
+    let (Some(header), Some(announced)) = (word(0), word(4)) else {
+        return Err("truncated header".to_owned());
+    };
+    if header as usize != MACOS_XINPGEN_SIZE {
+        return Err(format!("unexpected xinpgen length {header}"));
+    }
+    let mut counts = [0; TCP_STATES.len()];
+    let mut records = 0;
+    let mut at = MACOS_XINPGEN_SIZE;
+    while let Some(len) = word(at) {
+        match len as usize {
+            // The trailer ends the list.
+            MACOS_XINPGEN_SIZE => break,
+            XTCPCB64_SIZE => {}
+            len => return Err(format!("unexpected xtcpcb64 length {len}")),
+        }
+        let state = word(at + XTCPCB64_STATE).ok_or("truncated record")?;
+        *counts
+            .get_mut(state as usize)
+            .ok_or_else(|| format!("unknown TCP state {state}"))? += 1;
+        records += 1;
+        at += XTCPCB64_SIZE;
+    }
+    Ok((records > 0 || announced == 0).then_some(counts))
+}
+
 native_only!(Netstat, "netstat");
 
 #[cfg(target_os = "freebsd")]
 pub use freebsd::Netstat;
 #[cfg(target_os = "linux")]
 pub use linux::Netstat;
+#[cfg(target_os = "macos")]
+pub use macos::Netstat;
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
@@ -347,9 +399,131 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Result,
+        anyhow,
+    };
+    use metrics::{
+        describe_gauge,
+        gauge,
+    };
+
+    use super::{
+        Config,
+        TCP_STATES,
+        count_pcblist,
+        describe,
+    };
+    use crate::{
+        collector::Collector,
+        sys::macos::{
+            Mib,
+            Uint,
+        },
+    };
+
+    pub struct Netstat {
+        tcp_count: Uint,
+        udp_count: Uint,
+        tcp_pcblist: Mib,
+        buf: Vec<u8>,
+        /// Whether missing access to the socket list has been logged.
+        warned: bool,
+    }
+
+    impl Netstat {
+        pub fn new(_config: &Config) -> Result<Self> {
+            Ok(Self {
+                tcp_count: Uint::new("net.inet.tcp.pcbcount")?,
+                udp_count: Uint::new("net.inet.udp.pcbcount")?,
+                tcp_pcblist: Mib::new("net.inet.tcp.pcblist64")?,
+                buf: Vec::new(),
+                warned: false,
+            })
+        }
+    }
+
+    impl Collector for Netstat {
+        fn name(&self) -> &'static str {
+            "netstat"
+        }
+
+        fn describe(&self) {
+            describe();
+            describe_gauge!(
+                "netstat_tcp_sockets",
+                "Open TCP sockets in any state, including listeners."
+            );
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            gauge!("netstat_tcp_sockets").set(self.tcp_count.read()? as f64);
+            gauge!("netstat_udp_sockets").set(self.udp_count.read()? as f64);
+
+            self.tcp_pcblist
+                .read_into(&mut self.buf)
+                .map_err(|e| anyhow!("reading net.inet.tcp.pcblist64: {e}"))?;
+            let counts =
+                count_pcblist(&self.buf).map_err(|e| anyhow!("net.inet.tcp.pcblist64: {e}"))?;
+            if let Some(counts) = counts {
+                for (state, count) in TCP_STATES.iter().zip(counts) {
+                    gauge!("netstat_tcp_connections", "state" => *state).set(count as f64);
+                }
+            } else if !self.warned {
+                self.warned = true;
+                tracing::warn!(
+                    "macOS doesn't show TCP sockets to this process, netstat_tcp_connections is \
+                     not exported"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_macos_pcblist() {
+        let generation = |count: u32| {
+            let mut g = vec![0u8; MACOS_XINPGEN_SIZE];
+            g[..4].copy_from_slice(&24u32.to_ne_bytes());
+            g[4..8].copy_from_slice(&count.to_ne_bytes());
+            g
+        };
+        let socket = |state: u32| {
+            let mut s = vec![0u8; XTCPCB64_SIZE];
+            s[..4].copy_from_slice(&472u32.to_ne_bytes());
+            s[XTCPCB64_STATE..XTCPCB64_STATE + 4].copy_from_slice(&state.to_ne_bytes());
+            s
+        };
+        let list = [
+            generation(3),
+            socket(1),
+            socket(4),
+            socket(4),
+            generation(3),
+        ]
+        .concat();
+        let counts = count_pcblist(&list).unwrap().unwrap();
+        assert_eq!((TCP_STATES[1], counts[1]), ("LISTEN", 1));
+        assert_eq!((TCP_STATES[4], counts[4]), ("ESTABLISHED", 2));
+        assert_eq!(counts.iter().sum::<u64>(), 3);
+
+        // What unprivileged processes get: a count, but no sockets.
+        let withheld = [generation(89), generation(89)].concat();
+        assert_eq!(count_pcblist(&withheld), Ok(None));
+        let none = [generation(0), generation(0)].concat();
+        assert_eq!(count_pcblist(&none), Ok(Some([0; 11])));
+
+        assert!(count_pcblist(&[generation(1), socket(11)].concat()).is_err());
+        assert!(count_pcblist(&[0; 24]).is_err());
+        assert!(count_pcblist(&[]).is_err());
+    }
 
     #[test]
     fn reads_xinpgen_count() {

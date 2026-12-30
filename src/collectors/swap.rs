@@ -12,6 +12,11 @@
 //! them) and the `pswpin`/`pswpout` page counters in `/proc/vmstat`. The
 //! device label is the swap device without `/dev/` (`zram0`, `nvme0n1p3`) or
 //! the full path of a swap file.
+//!
+//! macOS sources: `vm.swapusage` (all swap files together; macOS adds and
+//! removes them as needed, so the total changes) and the `swapins`/`swapouts`
+//! page counters of `HOST_VM_INFO64`. The device label is the common path
+//! prefix of the swap files (`vm.swapfileprefix`).
 
 use std::time::Duration;
 
@@ -29,8 +34,8 @@ pub struct Config {
 }
 
 #[cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 pub fn describe() {
     describe_gauge!("swap_total_bytes", "Size of the swap device.");
@@ -155,6 +160,8 @@ native_only!(Swap, "swap");
 pub use freebsd::Swap;
 #[cfg(target_os = "linux")]
 pub use linux::Swap;
+#[cfg(target_os = "macos")]
+pub use macos::Swap;
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
@@ -331,6 +338,73 @@ mod linux {
             let (pages_in, pages_out) = self.pages()?;
             counter!("swap_in_bytes_total").absolute(pages_in * self.page_size);
             counter!("swap_out_bytes_total").absolute(pages_out * self.page_size);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Context,
+        Result,
+    };
+    use metrics::{
+        counter,
+        gauge,
+    };
+
+    use super::{
+        Config,
+        describe,
+    };
+    use crate::{
+        collector::Collector,
+        sys::{
+            macos::{
+                Host,
+                Mib,
+            },
+            page_size,
+        },
+    };
+
+    pub struct Swap {
+        host: Host,
+        page_size: u64,
+        usage: Mib,
+        device: String,
+    }
+
+    impl Swap {
+        pub fn new(_config: &Config) -> Result<Self> {
+            Ok(Self {
+                host: Host::new(),
+                page_size: page_size(),
+                usage: Mib::new("vm.swapusage")?,
+                device: Mib::new("vm.swapfileprefix")?
+                    .read_string()
+                    .context("reading vm.swapfileprefix")?,
+            })
+        }
+    }
+
+    impl Collector for Swap {
+        fn name(&self) -> &'static str {
+            "swap"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            let usage: libc::xsw_usage = self.usage.read().context("reading vm.swapusage")?;
+            gauge!("swap_total_bytes", "device" => self.device.clone()).set(usage.xsu_total as f64);
+            gauge!("swap_used_bytes", "device" => self.device.clone()).set(usage.xsu_used as f64);
+            let vm = self.host.vm_statistics()?;
+            counter!("swap_in_bytes_total").absolute(vm.swapins * self.page_size);
+            counter!("swap_out_bytes_total").absolute(vm.swapouts * self.page_size);
             Ok(())
         }
     }
