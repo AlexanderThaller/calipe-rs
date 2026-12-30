@@ -23,7 +23,7 @@ everything else is my proposed default.
 * Config compatibility with Telegraf. We use our own config format (close to Telegraf's).
 * Plugins beyond what the config uses. Adding a module later should be easy.
 * pf on Linux. Every other input also runs on Linux (NixOS hosts), see <<linux>>.
-* kernel, zfs, smart and pf on macOS, see <<macos>>.
+* kernel, zfs and pf on macOS, see <<macos>>.
 
 == Architecture
 
@@ -586,14 +586,18 @@ has no source for are absent.
 |cpu
 |`host_processor_info(PROCESSOR_CPU_LOAD_INFO)`; modes user, system, idle, nice. The kernel's tick
 counters are 32 bits wide, so they are accumulated per CPU and the total is summed from them (the
-kernel's own sum wraps after weeks). `temperature` and `frequency` are startup errors: there is no
-public interface.
+kernel's own sum wraps after weeks). There is no public interface for temperature and frequency.
+Opt-in `temperature` uses IOKit's private `IOHIDEventSystemClient` functions, looked up at run time so
+that a release without them only breaks this option: `cpu_temperature_celsius{sensor}` is the hottest
+and the average of the chip's `tdie` sensors, which can't be assigned to CPUs. `frequency` is a
+startup error.
 
 |mem
 |`host_statistics64(HOST_VM_INFO64)`. `mem_bytes{state}` partitions `hw.memsize_usable` into free,
 speculative, active, inactive, throttled, wired, compressed and other (normally 0).
 `mem_available_bytes` = free + file-backed + purgeable. macOS adds `mem_compressor_stored_bytes` and
-`mem_{compressed,decompressed}_pages_total`; there are no buffer, user-wired or page daemon metrics.
+`mem_{compressed,decompressed}_pages_total`, and the kernel's verdict as `mem_pressure_level` (1 normal,
+2 warning, 4 critical) and `mem_pressure_free_ratio`; there are no buffer, user-wired or page daemon metrics.
 Matches `vm_stat`.
 
 |swap
@@ -622,7 +626,7 @@ container's, so don't sum over them. Matches `df -k`.
 |netstat
 |`net.inet.{tcp,udp}.pcbcount` as `netstat_tcp_sockets` (macOS only) and `netstat_udp_sockets`.
 `netstat_tcp_connections{state}` is counted from `net.inet.tcp.pcblist64`, which has no sockets in it
-for unprivileged processes (root is untested).
+for unprivileged processes. As root, the states add up to `netstat_tcp_sockets`.
 
 |processes + procstat
 |`kern.proc.all`, then `PROC_PIDTASKINFO` per process. States: running (a thread is runnable),
@@ -635,9 +639,14 @@ Matches getrusage(2) and lsof(8).
 |chrony, dns_query, http_response, internal
 |Portable, unchanged.
 
-|kernel, zfs, smart, pf
+|smart
+|NVMe only, as `diskN`: IOKit's NVMe SMART library (a public header) returns the SMART log page and
+IDENTIFY data, which are parsed as on the other systems. Works without root. Disk images and USB disks
+don't offer it.
+
+|kernel, zfs, pf
 |Not implemented. macOS has no system-wide counters for context switches, interrupts or syscalls;
-NVMe SMART data, OpenZFS on macOS and its pf would each need their own implementation.
+OpenZFS on macOS and its pf would each need their own implementation.
 |===
 
 === Verification
@@ -647,9 +656,12 @@ against `netstat -ibdn`, `ioreg`, `df -k` and `vm_stat` (each counter read befor
 has to enclose its value), procstat against getrusage(2) of a test process and `lsof`. ps(1) can't be
 used there: it doesn't show memory and CPU use without an entitlement.
 
-Not yet verified: running as root, in particular whether root is enough for the TCP socket list (so
-`netstat_tcp_connections` is only tested with synthetic records) and for other users' processes; Intel
-Macs; older macOS releases.
+As root (launch daemon) every process is readable (`processes{state="unknown"}` is 0) and
+`netstat_tcp_connections` is there. smart and temperature were compared with small C programs that use
+the same interfaces; the temperatures rise under load.
+
+Not yet verified: Intel Macs, other Apple chips (their sensors may have other names; then
+`temperature = true` is a startup error), older macOS releases, external NVMe disks.
 
 [[testing]]
 == Testing and verification

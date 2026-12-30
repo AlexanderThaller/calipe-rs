@@ -1,5 +1,5 @@
-# calipers configuration for macOS. The kernel, zfs, smart and pf inputs don't
-# exist there, and neither do cpu's temperature and frequency options.
+# calipers configuration for macOS. The kernel, zfs and pf inputs don't exist
+# there, and neither does cpu's frequency option.
 
 [agent]
 interval = "10s"
@@ -10,6 +10,7 @@ interval = "10s"
 listen = "127.0.0.1:9273"   # "0.0.0.0:9273" to scrape from other hosts
 
 [inputs.cpu]
+# temperature = true     # Apple silicon; uses a private interface of macOS
 
 [inputs.disk]
 # The volumes of an APFS container share its space, so one of them is enough:
@@ -29,6 +30,8 @@ interfaces = ["en*"]     # default: all up, non-loopback
 
 [[inputs.procstat]]
 exe = "^calipers$"
+
+[inputs.smart]            # NVMe disks
 
 [inputs.swap]
 

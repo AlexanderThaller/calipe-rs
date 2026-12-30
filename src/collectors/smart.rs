@@ -25,17 +25,20 @@
 //! * NVMe (`nvmeN`): `NVME_IOCTL_ADMIN_CMD` on the controller character device.
 //!   Needs `CAP_SYS_ADMIN`.
 //!
+//! On macOS, NVMe disks (`diskN`, including the internal Apple SSD) are read
+//! with `IOKit`'s NVMe SMART library (`NVMeSMARTLibExternal.h`), which returns
+//! the same two data structures and needs no privileges. SATA isn't supported.
+//!
 //! With `nocheck = "standby"` (the default, like Telegraf), a SATA disk in
 //! standby is not read, so monitoring doesn't spin it up.
 //!
 //! SMART values are device state (lifetime totals of the physical disk), so
 //! they're exported as gauges: a replaced disk starts over.
 
-// The helpers are only used by the FreeBSD and Linux implementations (and
-// tests).
+// The helpers are only used by the platform implementations (and tests).
 #![cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 
 use std::time::Duration;
@@ -49,8 +52,8 @@ pub struct Config {
     /// Default 60s: SMART data changes slowly, and drives log every query.
     #[serde(default, with = "humantime_serde")]
     pub interval: Option<Duration>,
-    /// Devices to read (e.g. `["ada0", "nvme0"]`, on Linux `["sda", "nvme0"]`);
-    /// empty means all found.
+    /// Devices to read (e.g. `["ada0", "nvme0"]`, on Linux `["sda", "nvme0"]`,
+    /// on macOS `["disk0"]`); empty means all found.
     #[serde(default)]
     pub devices: Vec<String>,
     /// Devices to skip; `/dev/` prefixes are ignored.
@@ -501,19 +504,21 @@ mod sat {
     }
 }
 
-freebsd_linux_only!(Smart, "smart");
+native_only!(Smart, "smart");
 
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 pub use native::Smart;
 
 #[cfg(target_os = "freebsd")]
 use freebsd as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 /// Reading and exporting, shared by the platforms; [`platform`] supplies
 /// device discovery and the command transports.
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[cfg(any(target_os = "freebsd", target_os = "linux", target_os = "macos"))]
 mod native {
     use std::{
         collections::HashMap,
@@ -655,7 +660,8 @@ mod native {
         for name in names {
             let result = (|| -> Result<Reading> {
                 if !devices.contains_key(&name) {
-                    let dev = if name.starts_with("nvme") {
+                    let nvme = cfg!(target_os = "macos") || name.starts_with("nvme");
+                    let dev = if nvme {
                         Device::Nvme(NvmeDevice::open(&name)?)
                     } else {
                         Device::Ata(AtaDevice::open(&name)?)
@@ -1347,6 +1353,67 @@ mod linux {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err).context("listing /sys/class/nvme"),
         }
+        names.sort();
+        Ok(names)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::io;
+
+    use anyhow::{
+        Context,
+        Result,
+        bail,
+    };
+
+    use super::native::AtaResult;
+    use crate::sys::macos::{
+        NvmeSmart,
+        nvme_smart_disks,
+    };
+
+    /// SATA disks aren't supported on macOS, so there is never one.
+    pub enum AtaDevice {}
+
+    impl AtaDevice {
+        pub fn open(name: &str) -> Result<Self> {
+            bail!("{name}: SATA disks are not supported on macOS")
+        }
+
+        pub fn command(
+            &mut self,
+            _command: u8,
+            _features: u8,
+            _lba_mid: u8,
+            _lba_high: u8,
+            _data: Option<&mut [u8; 512]>,
+        ) -> io::Result<AtaResult> {
+            match *self {}
+        }
+    }
+
+    pub struct NvmeDevice(NvmeSmart);
+
+    impl NvmeDevice {
+        pub fn open(name: &str) -> Result<Self> {
+            NvmeSmart::open(name)
+                .map(Self)
+                .with_context(|| format!("opening {name}"))
+        }
+
+        pub fn identify_controller(&self, buf: &mut [u8; 4096]) -> io::Result<()> {
+            self.0.identify_controller(buf)
+        }
+
+        pub fn health_log(&self, buf: &mut [u8; 512]) -> io::Result<()> {
+            self.0.health_log(buf)
+        }
+    }
+
+    pub fn discover() -> Result<Vec<String>> {
+        let mut names = nvme_smart_disks().context("listing NVMe disks")?;
         names.sort();
         Ok(names)
     }
