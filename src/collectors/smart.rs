@@ -28,6 +28,8 @@
 //! On macOS, NVMe disks (`diskN`, including the internal Apple SSD) are read
 //! with `IOKit`'s NVMe SMART library (`NVMeSMARTLibExternal.h`), which returns
 //! the same two data structures and needs no privileges. SATA isn't supported.
+//! Only one program at a time can be connected to a disk's SMART data, so the
+//! connection is closed after every collection.
 //!
 //! With `nocheck = "standby"` (the default, like Telegraf), a SATA disk in
 //! standby is not read, so monitoring doesn't spin it up.
@@ -672,8 +674,10 @@ mod native {
                     Device::Ata(dev) => read_ata(dev, standby),
                     Device::Nvme(dev) => read_nvme(dev),
                 };
-                if reading.is_err() {
+                if reading.is_err() || cfg!(target_os = "macos") {
                     // Reopen next time, e.g. after the device was re-attached.
+                    // macOS allows one connection per disk, so keeping it would
+                    // lock out every other program.
                     devices.remove(&name);
                 }
                 Ok(reading?)

@@ -646,7 +646,8 @@ Matches getrusage(2) and lsof(8).
 |smart
 |NVMe only, as `diskN`: IOKit's NVMe SMART library (a public header) returns the SMART log page and
 IDENTIFY data, which are parsed as on the other systems. Works without root. Disk images and USB disks
-don't offer it.
+don't offer it. A disk allows only one SMART connection at a time, so calipers opens one per collection
+and closes it again.
 
 |gpu (macOS only)
 |`IOReport`: `gpu_busy_seconds_total` (time in any GPU performance state but off) and

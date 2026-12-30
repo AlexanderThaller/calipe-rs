@@ -555,7 +555,11 @@ pub fn nvme_smart_disks() -> io::Result<Vec<String>> {
     Ok(nvme_smart_services()?.map(|(name, _)| name).collect())
 }
 
-/// Apple's NVMe SMART library, opened for one disk. Works without root.
+/// `kIOReturnNoResources`: the disk already has a SMART connection.
+const NO_RESOURCES: kern_return_t = 0xe000_02be_u32.cast_signed();
+
+/// Apple's NVMe SMART library, opened for one disk. Works without root. The
+/// driver allows one connection per disk, so don't keep it.
 pub struct NvmeSmart {
     smart: ptr::NonNull<*mut NvmeSmartInterface>,
     /// Owns the connection to the driver that `smart` uses.
@@ -608,6 +612,12 @@ impl NvmeSmart {
                 &raw mut score,
             )
         };
+        if code == NO_RESOURCES {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "another program is reading its SMART data",
+            ));
+        }
         mach_result("IOCreatePlugInInterfaceForService", code)?;
         let plugin = PlugIn(
             ptr::NonNull::new(plugin)
