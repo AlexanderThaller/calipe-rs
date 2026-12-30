@@ -1,10 +1,11 @@
 = calipe-rs
 
-`calipers` is a lightweight system metrics agent for FreeBSD and Linux that exposes a Prometheus
+`calipers` is a lightweight system metrics agent for FreeBSD, Linux and macOS that exposes a Prometheus
 endpoint. It replaces a Telegraf setup (see `resources/telegraf.conf`) and reads everything
-in-process through sysctl and ioctl (FreeBSD) or procfs, sysfs, netlink and ioctl (Linux): no
-`zpool`, `pfctl`, `smartctl` or `chronyc` processes. Every input except `pf` runs on both; the Linux
-differences are in link:dev.adoc#linux[`dev.adoc`]. Design notes, metric
+in-process through sysctl and ioctl (FreeBSD), procfs, sysfs, netlink and ioctl (Linux) or sysctl,
+Mach, libproc and IOKit (macOS): no `zpool`, `pfctl`, `smartctl` or `chronyc` processes. Every input
+except `pf` runs on FreeBSD and Linux; macOS also lacks `kernel`, `zfs` and `smart`. The differences
+are in link:dev.adoc#linux[`dev.adoc` (Linux)] and link:dev.adoc#macos[`dev.adoc` (macOS)]. Design notes, metric
 definitions and verification details are in link:dev.adoc[`dev.adoc`].
 
 == Deploy
@@ -63,6 +64,31 @@ and `systemctl reload calipers` sends SIGHUP. It runs as root with only `CAP_SYS
 `settings` enables smart (option `capabilities`). It deliberately has no mount namespace
 (`ProtectSystem`, `PrivateTmp`, `DynamicUser`, ...), because the disk input must see the host's
 mounts. `nix flake check` runs the tests and a NixOS VM test with every Linux input.
+
+== macOS
+
+Build with `cargo build --profile deploy` (needs Xcode or its command line tools, and `protoc`) or
+`nix build` (Apple silicon), then install the binary, a config and the launchd job:
+
+[source,sh]
+----
+sudo install -d /usr/local/bin /usr/local/etc
+sudo install -m 0755 target/deploy/calipers /usr/local/bin/calipers   # or result/bin/calipers
+sudo install -m 0644 resources/macos/calipers.toml /usr/local/etc/calipers.toml   # first time only
+sudo install -m 0644 resources/macos/ws.thaller.calipers.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/ws.thaller.calipers.plist
+----
+
+`sudo launchctl kill HUP system/ws.thaller.calipers` reloads the config,
+`sudo launchctl kickstart -k system/ws.thaller.calipers` restarts, `sudo launchctl bootout
+system/ws.thaller.calipers` stops it. The log is `/var/log/calipers.log`.
+
+calipers also runs without root, but then macOS hides other users' processes (counted as
+`processes{state="unknown"}`, no procstat series) and the TCP socket list (no
+`netstat_tcp_connections`, only the total `netstat_tcp_sockets`). Running as root is not tested yet.
+
+If linking fails with `library not found for -liconv`, a Nix `cc` comes before Apple's in `PATH`: use
+`nix develop`, or put `/usr/bin` first.
 
 == Service
 
@@ -126,7 +152,7 @@ The JSON is generated: edit `resources/grafana/generate.py` (overview), `generat
 
 == Development
 
-* `cargo test`, `cargo clippy --all-targets` (Linux) and
+* `cargo test`, `cargo clippy --all-targets` (Linux or macOS) and
   `cargo clippy --all-targets --target x86_64-unknown-freebsd`.
 * `resources/firecracker/scripts/cross-build.sh build --release` cross-compiles for FreeBSD
   (clang + lld, FreeBSD base as sysroot; `FREEBSD_VERSION=14.5` for 14.x).

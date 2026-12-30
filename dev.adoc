@@ -23,6 +23,7 @@ everything else is my proposed default.
 * Config compatibility with Telegraf. We use our own config format (close to Telegraf's).
 * Plugins beyond what the config uses. Adding a module later should be easy.
 * pf on Linux. Every other input also runs on Linux (NixOS hosts), see <<linux>>.
+* kernel, zfs, smart and pf on macOS, see <<macos>>.
 
 == Architecture
 
@@ -569,6 +570,85 @@ OpenZFS 2.4.4) as listed above. `nix flake check` runs the unit tests and a NixO
 emulated AHCI SATA disk, an NVMe controller and a file-backed ZFS pool, and compares disk, procstat,
 zfs and smart values with df, ps, zpool and smartctl. Not yet verified: SMART on real hardware,
 scrub/resilver metrics, mirror/raidz/degraded pools, and multi-socket temperature mapping.
+
+[[macos]]
+== macOS
+
+The rules are the same: no helper processes, only sysctl, Mach host statistics, libproc and the I/O
+Registry. `src/sys/sysctl.rs` is shared with FreeBSD, the rest is in `src/sys/macos.rs`. Metrics macOS
+has no source for are absent.
+
+[cols="1,4"]
+|===
+|Module |macOS source and differences from FreeBSD
+
+|cpu
+|`host_processor_info(PROCESSOR_CPU_LOAD_INFO)`; modes user, system, idle, nice. The kernel's tick
+counters are 32 bits wide, so they are accumulated per CPU and the total is summed from them (the
+kernel's own sum wraps after weeks). `temperature` and `frequency` are startup errors: there is no
+public interface.
+
+|mem
+|`host_statistics64(HOST_VM_INFO64)`. `mem_bytes{state}` partitions `hw.memsize_usable` into free,
+speculative, active, inactive, throttled, wired, compressed and other (normally 0).
+`mem_available_bytes` = free + file-backed + purgeable. macOS adds `mem_compressor_stored_bytes` and
+`mem_{compressed,decompressed}_pages_total`; there are no buffer, user-wired or page daemon metrics.
+Matches `vm_stat`.
+
+|swap
+|`vm.swapusage` for all swap files together (`device` is `vm.swapfileprefix`), `swapins`/`swapouts`
+times the page size. The total changes, since macOS adds swap files as needed.
+
+|system
+|getloadavg(3), `kern.boottime`, `hw.activecpu`, utmpx.
+
+|disk
+|getfsstat(2) and statfs(2). autofs, devfs, devicefs (Xcode devices) and nullfs (app translocation) are
+always skipped. The volumes of an APFS container share its space: total and free are the
+container's, so don't sum over them. Matches `df -k`.
+
+|diskio
+|`Statistics` of every `IOBlockStorageDriver` in the I/O Registry; types read and write only. No
+`diskio_busy_seconds_total` or `diskio_in_progress`. Attached disk images are included. Matches
+`iostat -I`.
+
+|net
+|One `IFMIB_IFALLDATA` sysctl. Not `NET_RT_IFLIST2`, whose byte counters the kernel cuts to 32 bits.
+`net_link_up` is the media status (`SIOCGIFXMEDIA`), absent for tunnels.
+`net_speed_bits_per_second` is absent above 4.3 Gb/s, where the kernel's value saturates. Matches
+`netstat -ibd` and ifconfig's `status:`.
+
+|netstat
+|`net.inet.{tcp,udp}.pcbcount` as `netstat_tcp_sockets` (macOS only) and `netstat_udp_sockets`.
+`netstat_tcp_connections{state}` is counted from `net.inet.tcp.pcblist64`, which has no sockets in it
+for unprivileged processes (root is untested).
+
+|processes + procstat
+|`kern.proc.all`, then `PROC_PIDTASKINFO` per process. States: running (a thread is runnable),
+sleeping, stopped, zombie, and unknown for other users' processes without root; then
+`processes_threads` is absent, and procstat only counts such processes in `procstat_lookup_pids`.
+Names are cut at 16 characters and restored from the executable's path; `pattern` matches
+`KERN_PROCARGS2`. Storage I/O is `procstat_block_io_bytes_total{op}`, context switches have no `type`.
+Matches getrusage(2) and lsof(8).
+
+|chrony, dns_query, http_response, internal
+|Portable, unchanged.
+
+|kernel, zfs, smart, pf
+|Not implemented. macOS has no system-wide counters for context switches, interrupts or syscalls;
+NVMe SMART data, OpenZFS on macOS and its pf would each need their own implementation.
+|===
+
+=== Verification
+
+Compared on an Apple silicon Mac mini (macOS 27.3), without root: net, diskio, disk, mem and swap
+against `netstat -ibdn`, `ioreg`, `df -k` and `vm_stat` (each counter read before and after calipers
+has to enclose its value), procstat against getrusage(2) of a test process and `lsof`. ps(1) can't be
+used there: it doesn't show memory and CPU use without an entitlement.
+
+Not yet verified: running as root, in particular whether root is enough for the TCP socket list (so
+`netstat_tcp_connections` is only tested with synthetic records) and for other users' processes; Intel
+Macs; older macOS releases.
 
 [[testing]]
 == Testing and verification
