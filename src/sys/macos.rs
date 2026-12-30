@@ -5,6 +5,9 @@
     reason = "safe wrappers around Mach, libproc and IOKit; each unsafe block states its invariant"
 )]
 
+pub mod ioreport;
+pub mod smc;
+
 use std::{
     ffi::CStr,
     io,
@@ -27,6 +30,7 @@ use core_foundation::{
         TCFType,
         kCFAllocatorDefault,
     },
+    data::CFData,
     dictionary::{
         CFDictionary,
         CFMutableDictionaryRef,
@@ -683,14 +687,17 @@ type FloatValue = unsafe extern "C" fn(*const c_void, i32) -> f64;
 // only used through this one owner.
 unsafe impl Send for TemperatureSensors {}
 
+fn missing_symbol(name: &CStr) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("this macOS release has no {}", name.to_string_lossy()),
+    )
+}
+
 fn private_symbol(name: &CStr) -> io::Result<ptr::NonNull<c_void>> {
     // SAFETY: NUL-terminated name.
-    ptr::NonNull::new(unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("this macOS release has no {}", name.to_string_lossy()),
-        )
-    })
+    ptr::NonNull::new(unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) })
+        .ok_or_else(|| missing_symbol(name))
 }
 
 /// `kIOHIDEventTypeTemperature`.
@@ -800,6 +807,89 @@ impl TemperatureSensors {
             })
             .collect()
     }
+}
+
+/// Property `key` of the power manager's device tree node, where Apple silicon
+/// keeps its performance state tables. The node's name differs between chips.
+pub fn power_manager_data(key: &str) -> io::Result<Option<Vec<u8>>> {
+    Ok(services(c"AppleARMIODevice")?
+        .find_map(|device| device.own_property(key)?.downcast::<CFData>())
+        .map(|data| data.bytes().to_vec()))
+}
+
+/// Memory the GPU driver has in use (`IOAccelerator`'s statistics); `None` if
+/// there is no GPU that reports it.
+pub fn gpu_memory_used() -> io::Result<Option<u64>> {
+    for gpu in services(c"IOAccelerator")? {
+        let Some(statistics) = gpu
+            .own_property("PerformanceStatistics")
+            .and_then(|v| v.downcast::<CFDictionary>())
+        else {
+            continue;
+        };
+        let key = CFString::from_static_string("In use system memory");
+        let Some(value) = statistics.find(key.as_CFTypeRef()) else {
+            continue;
+        };
+        // SAFETY: a live CF object, owned by the dictionary.
+        let value = unsafe { CFType::wrap_under_get_rule(*value) };
+        return Ok(value
+            .downcast::<CFNumber>()
+            .and_then(|n| n.to_i64())
+            .and_then(|n| u64::try_from(n).ok()));
+    }
+    Ok(None)
+}
+
+/// The thermal pressure level, a public notification
+/// (`libkern/OSThermalNotification.h`).
+pub struct ThermalPressure(c_int);
+
+impl ThermalPressure {
+    pub fn new() -> io::Result<Self> {
+        let mut token = 0;
+        // SAFETY: NUL-terminated name; `token` is valid for writes.
+        let status = unsafe {
+            notify_register_check(
+                c"com.apple.system.thermalpressurelevel".as_ptr(),
+                &raw mut token,
+            )
+        };
+        if status == 0 {
+            Ok(Self(token))
+        } else {
+            Err(io::Error::other(format!(
+                "notify_register_check: error {status}"
+            )))
+        }
+    }
+
+    /// 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping.
+    pub fn level(&self) -> io::Result<u64> {
+        let mut level = 0;
+        // SAFETY: a registered token; `level` is valid for writes.
+        let status = unsafe { notify_get_state(self.0, &raw mut level) };
+        if status == 0 {
+            Ok(level)
+        } else {
+            Err(io::Error::other(format!(
+                "notify_get_state: error {status}"
+            )))
+        }
+    }
+}
+
+impl Drop for ThermalPressure {
+    fn drop(&mut self) {
+        // SAFETY: we own the token.
+        unsafe { notify_cancel(self.0) };
+    }
+}
+
+unsafe extern "C" {
+    fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+    fn notify_get_state(token: c_int, state: *mut u64) -> u32;
+    fn notify_cancel(token: c_int) -> u32;
 }
 
 #[cfg(test)]

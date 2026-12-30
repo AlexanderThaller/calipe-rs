@@ -27,6 +27,12 @@
 //! `tdie` sensors spread over the chip. They can't be told apart by CPU (and
 //! some may sit on the GPU), so only the hottest one and the average are
 //! exported.
+//!
+//! `frequency` comes from the private `IOReport` library: how long each CPU was
+//! in which performance state, and the states' frequencies from the device
+//! tree. It is the average over the time the CPU was active since the last
+//! collection. That is the frequency the chip asked for: under full load an M6
+//! really runs 3 to 9 % below the highest state.
 
 // The helpers are only used by the platform implementations (and tests).
 #![cfg_attr(
@@ -63,7 +69,7 @@ pub struct Config {
     #[serde(default)]
     pub temperature: bool,
     /// Export `cpu_frequency_hertz` (needs cpufreq(4); on Linux cpufreq;
-    /// not available on macOS).
+    /// on macOS Apple silicon).
     #[serde(default)]
     pub frequency: bool,
 }
@@ -105,6 +111,37 @@ fn hottest_and_average(celsius: impl IntoIterator<Item = f64>) -> Option<(f64, f
         .collect();
     let hottest = valid.iter().copied().reduce(f64::max)?;
     Some((hottest, valid.iter().sum::<f64>() / valid.len() as f64))
+}
+
+/// Frequencies in hertz from a `voltage-statesN-sram` property: pairs of
+/// little-endian u32, frequency and voltage. Newer chips (seen on an M6) have
+/// kHz, older ones Hz; no CPU state is below 10 MHz or above 10 GHz.
+#[cfg(any(target_os = "macos", test))]
+fn state_frequencies(table: &[u8]) -> Vec<f64> {
+    table
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|entry| u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]))
+        .map(|raw| f64::from(raw) * if raw < 10_000_000 { 1e3 } else { 1.0 })
+        .collect()
+}
+
+/// Average frequency over the active time between two samples of the seconds
+/// per state, lowest state first. A CPU that wasn't active is at the lowest.
+#[cfg(any(target_os = "macos", test))]
+fn average_frequency(before: &[f64], now: &[f64], frequencies: &[f64]) -> Option<f64> {
+    let active = before.iter().zip(now).map(|(b, n)| (n - b).max(0.0));
+    let (time, cycles) = active
+        .zip(frequencies)
+        .fold((0.0, 0.0), |(time, cycles), (seconds, hertz)| {
+            (time + seconds, cycles + seconds * hertz)
+        });
+    if time > 0.0 {
+        Some(cycles / time)
+    } else {
+        frequencies.first().copied()
+    }
 }
 
 /// Ticks of one macOS CPU, accumulated from the kernel's 32-bit counters.
@@ -794,16 +831,23 @@ mod macos {
         Config,
         MACOS_MODES,
         WideTicks,
+        average_frequency,
         describe,
         export_modes,
         hottest_and_average,
         is_die_sensor,
+        state_frequencies,
     };
     use crate::{
         collector::Collector,
         sys::macos::{
             Host,
             TemperatureSensors,
+            ioreport::{
+                IoReport,
+                Value,
+            },
+            power_manager_data,
         },
     };
 
@@ -814,6 +858,86 @@ mod macos {
         totalcpu: bool,
         cpus: Vec<WideTicks>,
         temperature: Option<TemperatureSensors>,
+        frequency: Option<Frequency>,
+    }
+
+    /// Current frequencies from the time spent in each performance state.
+    struct Frequency {
+        report: IoReport,
+        /// Per CPU: the frequencies of its states and the seconds in them.
+        cpus: Vec<(Vec<f64>, Vec<f64>)>,
+    }
+
+    impl Frequency {
+        fn new(cpus: usize) -> Result<Self> {
+            let table = |key: &str| -> Result<Vec<f64>> {
+                Ok(state_frequencies(&power_manager_data(key)?.with_context(
+                    || format!("the device tree has no {key}"),
+                )?))
+            };
+            let efficiency = table("voltage-states1-sram")?;
+            let performance = table("voltage-states5-sram")?;
+            let report = IoReport::new("CPU Stats", Some("CPU Core Performance States"))?;
+            let states = Self::read(&report)?;
+            if states.len() != cpus {
+                bail!("found the states of {} CPUs, not {cpus}", states.len());
+            }
+            let cpus = states
+                .into_iter()
+                .map(|(name, seconds)| {
+                    let table = if name.starts_with('E') {
+                        &efficiency
+                    } else {
+                        &performance
+                    };
+                    if table.len() != seconds.len() {
+                        bail!(
+                            "{name} has {} states, but {} frequencies are known",
+                            seconds.len(),
+                            table.len()
+                        );
+                    }
+                    Ok((table.clone(), seconds))
+                })
+                .collect::<Result<_>>()?;
+            Ok(Self { report, cpus })
+        }
+
+        /// Name and seconds per active state (lowest first) of each CPU. The
+        /// channels are in the order of the CPU numbers.
+        fn read(report: &IoReport) -> Result<Vec<(String, Vec<f64>)>> {
+            Ok(report
+                .sample()?
+                .into_iter()
+                .filter_map(|channel| match channel.value {
+                    Value::States(states) => Some((
+                        channel.name,
+                        states
+                            .into_iter()
+                            // The others are IDLE, DOWN and OFF.
+                            .filter(|(state, _)| state.starts_with('V'))
+                            .map(|(_, seconds)| seconds)
+                            .collect(),
+                    )),
+                    Value::Simple(_) => None,
+                })
+                .collect())
+        }
+
+        fn collect(&mut self) -> Result<()> {
+            let states = Self::read(&self.report)?;
+            if states.len() != self.cpus.len() {
+                bail!("the number of CPUs with performance states changed");
+            }
+            for (i, ((frequencies, last), (_, now))) in self.cpus.iter_mut().zip(states).enumerate()
+            {
+                if let Some(hertz) = average_frequency(last, &now, frequencies) {
+                    gauge!("cpu_frequency_hertz", "cpu" => i.to_string()).set(hertz);
+                }
+                *last = now;
+            }
+            Ok(())
+        }
     }
 
     fn read_temperature(sensors: &TemperatureSensors) -> Option<(f64, f64)> {
@@ -832,9 +956,6 @@ mod macos {
 
     impl Cpu {
         pub fn new(config: &Config) -> Result<Self> {
-            if config.frequency {
-                bail!("frequency = true is not supported on macOS");
-            }
             let temperature = if config.temperature {
                 let sensors =
                     TemperatureSensors::new(is_die_sensor).context("temperature = true")?;
@@ -846,13 +967,19 @@ mod macos {
                 None
             };
             let host = Host::new();
+            let cpus: Vec<_> = host.cpu_ticks()?.into_iter().map(WideTicks::new).collect();
+            let frequency = config
+                .frequency
+                .then(|| Frequency::new(cpus.len()).context("frequency = true"))
+                .transpose()?;
             Ok(Self {
-                cpus: host.cpu_ticks()?.into_iter().map(WideTicks::new).collect(),
+                cpus,
                 host,
                 hz: clock_ticks()?,
                 percpu: config.percpu,
                 totalcpu: config.totalcpu,
                 temperature,
+                frequency,
             })
         }
     }
@@ -899,6 +1026,7 @@ mod macos {
                 );
             }
             // Last, so that a failure doesn't cost the CPU times.
+            let frequency = self.frequency.as_mut().map_or(Ok(()), Frequency::collect);
             if let Some(sensors) = &self.temperature {
                 let Some((hottest, average)) = read_temperature(sensors) else {
                     bail!("no temperature sensor of the chip answered");
@@ -906,7 +1034,7 @@ mod macos {
                 gauge!("cpu_temperature_celsius", "sensor" => "hottest").set(hottest);
                 gauge!("cpu_temperature_celsius", "sensor" => "average").set(average);
             }
-            Ok(())
+            frequency
         }
     }
 }
@@ -1068,6 +1196,31 @@ btime 1791358996
             temperature_sensors(&both, &cpus),
             [("tctl", vec![0, 1, 2, 3])]
         );
+    }
+
+    #[test]
+    fn averages_frequencies() {
+        // The first two efficiency states of an M6 (kHz), and of an M1 (Hz).
+        let table = |raw: [u32; 2]| -> Vec<u8> {
+            raw.iter()
+                .flat_map(|f| [f.to_le_bytes(), 750u32.to_le_bytes()].concat())
+                .collect()
+        };
+        let m6 = state_frequencies(&table([972_000, 1_152_000]));
+        assert_eq!(m6, [972e6, 1152e6]);
+        assert_eq!(
+            state_frequencies(&table([600_000_000, 972_000_000])),
+            [600e6, 972e6]
+        );
+
+        let average = average_frequency(&[10.0, 5.0], &[11.0, 6.0], &m6);
+        assert_eq!(average, Some(1062e6));
+        assert_eq!(
+            average_frequency(&[1.0, 2.0], &[1.0, 2.0], &m6),
+            Some(972e6),
+            "idle"
+        );
+        assert_eq!(average_frequency(&[], &[], &[]), None);
     }
 
     #[test]

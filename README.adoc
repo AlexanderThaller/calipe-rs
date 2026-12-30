@@ -4,7 +4,8 @@
 endpoint. It replaces a Telegraf setup (see `resources/telegraf.conf`) and reads everything
 in-process through sysctl and ioctl (FreeBSD), procfs, sysfs, netlink and ioctl (Linux) or sysctl,
 Mach, libproc and IOKit (macOS): no `zpool`, `pfctl`, `smartctl` or `chronyc` processes. Every input
-except `pf` runs on FreeBSD and Linux; macOS also lacks `kernel` and `zfs`. The differences
+except `pf` runs on FreeBSD and Linux; macOS also lacks `kernel` and `zfs`, but has
+`gpu` and `sensors` (fans, power, thermal pressure). The differences
 are in link:dev.adoc#linux[`dev.adoc` (Linux)] and link:dev.adoc#macos[`dev.adoc` (macOS)]. Design notes, metric
 definitions and verification details are in link:dev.adoc[`dev.adoc`].
 
