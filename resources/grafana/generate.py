@@ -102,7 +102,8 @@ add(
 )
 add(
     ts("Hottest CPU core by host", [(f'max by (host) (cpu_temperature_celsius{{{S}}})', "{{host}}")],
-       unit="celsius", x=0, w=8),
+       unit="celsius", x=0, w=8,
+       desc="On macOS the hottest sensor of the chip. Needs temperature = true in [inputs.cpu]."),
     ts("Context switches and interrupts (selected hosts)", [
         (f'sum(rate(kernel_context_switches_total{{{S}}}[{RI}]))', "context switches"),
         (f'sum by (type) (rate(kernel_interrupts_total{{{S}}}[{RI}]))', "{{type}} interrupts"),
@@ -133,6 +134,20 @@ add(
         (f'sum by (host) (mem_zfs_arc_bytes{{{S}}})', "{{host}} ARC"),
         (f'sum by (host) (swap_used_bytes{{{S}}})', "{{host}} swap used"),
     ], unit="bytes", x=16, w=8),
+)
+pressure = ts("Memory pressure by host (macOS)", [(f'max by (host) (mem_pressure_level{{{S}}})', "{{host}}")],
+              x=0, w=12, minv=0, maxv=4, thresholds=steps((2, "orange"), (4, "red")), no_value="No macOS hosts",
+              desc="The kernel's verdict: 1 normal, 2 warning, 4 critical.")
+pressure["fieldConfig"]["defaults"]["mappings"] = [{"type": "value", "options": {
+    "1": {"text": "normal"}, "2": {"text": "warning"}, "4": {"text": "critical"}}}]
+pressure["options"]["legend"]["calcs"] = ["max", "lastNotNull"]
+add(
+    pressure,
+    ts("Memory available under pressure by host (macOS)",
+       [(f'min by (host) (mem_pressure_free_ratio{{{S}}})', "{{host}}")],
+       unit="percentunit", x=12, w=12, minv=0, maxv=1, no_value="No macOS hosts",
+       desc="Share of memory the kernel counts as available when it judges the pressure, "
+            "as memory_pressure(1) prints it."),
 )
 
 # ---------------------------------------------------------------- Storage
