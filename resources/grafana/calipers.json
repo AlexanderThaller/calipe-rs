@@ -2045,7 +2045,7 @@
       "type": "timeseries",
       "id": 22,
       "title": "Average CPU frequency by host",
-      "description": "Mean clock over all cores. Needs frequency = true in [inputs.cpu].",
+      "description": "Mean clock over all cores; on macOS of the time they were active. Needs frequency = true in [inputs.cpu].",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2540,7 +2540,7 @@
     {
       "type": "row",
       "id": 30,
-      "title": "Storage",
+      "title": "Mac hardware",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -2553,6 +2553,383 @@
     {
       "type": "timeseries",
       "id": 31,
+      "title": "GPU busy by host",
+      "description": "Share of time the GPU was powered up. Needs [inputs.gpu].",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 55
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (rate(gpu_busy_seconds_total{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"}[$__rate_interval]))",
+          "refId": "A",
+          "legendFormat": "{{host}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No macOS hosts",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 32,
+      "title": "Power by host",
+      "description": "Whole system from [inputs.sensors], GPU as estimated by the chip.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 55
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (sensors_system_power_watts{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"})",
+          "refId": "A",
+          "legendFormat": "{{host}} system"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (rate(gpu_energy_joules_total{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"}[$__rate_interval]))",
+          "refId": "B",
+          "legendFormat": "{{host}} GPU"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No macOS hosts"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 33,
+      "title": "Fan speed by host",
+      "description": "Needs [inputs.sensors].",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 55
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host, fan) (sensors_fan_rpm{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"})",
+          "refId": "A",
+          "legendFormat": "{{host}} fan {{fan}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "rotrpm",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No macOS hosts"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 34,
+      "title": "Thermal pressure by host",
+      "description": "From moderate on, macOS slows the machine down to cool it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 63
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (sensors_thermal_pressure_level{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"})",
+          "refId": "A",
+          "legendFormat": "{{host}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "noValue": "No macOS hosts",
+          "min": 0,
+          "max": 4,
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "nominal"
+                },
+                "1": {
+                  "text": "moderate"
+                },
+                "2": {
+                  "text": "heavy"
+                },
+                "3": {
+                  "text": "trapping"
+                },
+                "4": {
+                  "text": "sleeping"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "max",
+            "lastNotNull"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 35,
+      "title": "GPU memory by host",
+      "description": "System memory in use by the GPU.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 63
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (host) (gpu_memory_used_bytes{job=~\"$job\", realm=~\"$realm\", host=~\"$host\"})",
+          "refId": "A",
+          "legendFormat": "{{host}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "noValue": "No macOS hosts"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "mean",
+            "max",
+            "lastNotNull"
+          ],
+          "sortBy": "Max",
+          "sortDesc": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "id": 36,
+      "title": "Storage",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 37,
       "title": "Filesystem and pool usage",
       "description": "",
       "datasource": {
@@ -2563,7 +2940,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 55
+        "y": 72
       },
       "targets": [
         {
@@ -2640,7 +3017,7 @@
     },
     {
       "type": "timeseries",
-      "id": 32,
+      "id": 38,
       "title": "Disk throughput by host",
       "description": "Reads up, writes down. Sum over all disks.",
       "datasource": {
@@ -2651,7 +3028,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 55
+        "y": 72
       },
       "targets": [
         {
@@ -2723,7 +3100,7 @@
     },
     {
       "type": "timeseries",
-      "id": 33,
+      "id": 39,
       "title": "Busiest disk by host",
       "description": "Busy share of the busiest disk per host (devstat busy time).",
       "datasource": {
@@ -2734,7 +3111,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 55
+        "y": 72
       },
       "targets": [
         {
@@ -2786,7 +3163,7 @@
     },
     {
       "type": "timeseries",
-      "id": 34,
+      "id": 40,
       "title": "Disk operations by host",
       "description": "Reads up, writes down.",
       "datasource": {
@@ -2797,7 +3174,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 63
+        "y": 80
       },
       "targets": [
         {
@@ -2869,7 +3246,7 @@
     },
     {
       "type": "timeseries",
-      "id": 35,
+      "id": 41,
       "title": "Disk latency by device",
       "description": "Average time per read or write operation.",
       "datasource": {
@@ -2880,7 +3257,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 63
+        "y": 80
       },
       "targets": [
         {
@@ -2930,7 +3307,7 @@
     },
     {
       "type": "timeseries",
-      "id": 36,
+      "id": 42,
       "title": "ZFS pool I/O by host",
       "description": "Reads up, writes down.",
       "datasource": {
@@ -2941,7 +3318,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 63
+        "y": 80
       },
       "targets": [
         {
@@ -3013,20 +3390,20 @@
     },
     {
       "type": "row",
-      "id": 37,
+      "id": 43,
       "title": "Network",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 71
+        "y": 88
       },
       "panels": []
     },
     {
       "type": "timeseries",
-      "id": 38,
+      "id": 44,
       "title": "Traffic by host",
       "description": "All interfaces except loopback. In up, out down.",
       "datasource": {
@@ -3037,7 +3414,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 72
+        "y": 89
       },
       "targets": [
         {
@@ -3109,7 +3486,7 @@
     },
     {
       "type": "timeseries",
-      "id": 39,
+      "id": 45,
       "title": "Errors and drops by host",
       "description": "",
       "datasource": {
@@ -3120,7 +3497,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 72
+        "y": 89
       },
       "targets": [
         {
@@ -3179,7 +3556,7 @@
     },
     {
       "type": "timeseries",
-      "id": 40,
+      "id": 46,
       "title": "TCP connections and pf states by host",
       "description": "",
       "datasource": {
@@ -3190,7 +3567,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 72
+        "y": 89
       },
       "targets": [
         {
@@ -3258,20 +3635,20 @@
     },
     {
       "type": "row",
-      "id": 41,
+      "id": 47,
       "title": "Health",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 80
+        "y": 97
       },
       "panels": []
     },
     {
       "type": "table",
-      "id": 42,
+      "id": 48,
       "title": "Problems",
       "description": "Everything that is unhealthy right now: ZFS pools and vdevs not ONLINE, failing SMART health, failing HTTP and DNS probes, unsynchronized clocks. Empty means all good.",
       "datasource": {
@@ -3282,7 +3659,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 81
+        "y": 98
       },
       "targets": [
         {
@@ -3387,7 +3764,7 @@
     },
     {
       "type": "table",
-      "id": 43,
+      "id": 49,
       "title": "Disks",
       "description": "SMART health per drive. Drives in standby are not woken up and keep their last values.",
       "datasource": {
@@ -3398,7 +3775,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 81
+        "y": 98
       },
       "targets": [
         {
@@ -3764,7 +4141,7 @@
     },
     {
       "type": "timeseries",
-      "id": 44,
+      "id": 50,
       "title": "Clock offset by host",
       "description": "",
       "datasource": {
@@ -3775,7 +4152,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 89
+        "y": 106
       },
       "targets": [
         {
@@ -3834,7 +4211,7 @@
     },
     {
       "type": "timeseries",
-      "id": 45,
+      "id": 51,
       "title": "Disk temperature",
       "description": "",
       "datasource": {
@@ -3845,7 +4222,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 89
+        "y": 106
       },
       "targets": [
         {
@@ -3895,7 +4272,7 @@
     },
     {
       "type": "timeseries",
-      "id": 46,
+      "id": 52,
       "title": "ZFS and disk errors",
       "description": "Only series with errors appear.",
       "datasource": {
@@ -3906,7 +4283,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 89
+        "y": 106
       },
       "targets": [
         {
@@ -3975,19 +4352,19 @@
     },
     {
       "type": "row",
-      "id": 47,
+      "id": 53,
       "title": "Probes",
       "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 97
+        "y": 114
       },
       "panels": [
         {
           "type": "table",
-          "id": 48,
+          "id": 54,
           "title": "HTTP probes",
           "description": "Latency averaged over the selected time range.",
           "datasource": {
@@ -3998,7 +4375,7 @@
             "h": 9,
             "w": 12,
             "x": 0,
-            "y": 98
+            "y": 115
           },
           "targets": [
             {
@@ -4267,7 +4644,7 @@
         },
         {
           "type": "table",
-          "id": 49,
+          "id": 55,
           "title": "DNS probes",
           "description": "Latency averaged over the selected time range.",
           "datasource": {
@@ -4278,7 +4655,7 @@
             "h": 9,
             "w": 12,
             "x": 12,
-            "y": 98
+            "y": 115
           },
           "targets": [
             {
@@ -4496,7 +4873,7 @@
         },
         {
           "type": "timeseries",
-          "id": 50,
+          "id": 56,
           "title": "HTTP latency p95",
           "description": "",
           "datasource": {
@@ -4507,7 +4884,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 107
+            "y": 124
           },
           "targets": [
             {
@@ -4557,7 +4934,7 @@
         },
         {
           "type": "timeseries",
-          "id": 51,
+          "id": 57,
           "title": "DNS latency p95",
           "description": "",
           "datasource": {
@@ -4568,7 +4945,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 107
+            "y": 124
           },
           "targets": [
             {
@@ -4620,19 +4997,19 @@
     },
     {
       "type": "row",
-      "id": 52,
+      "id": 58,
       "title": "Monitored processes",
       "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 115
+        "y": 132
       },
       "panels": [
         {
           "type": "timeseries",
-          "id": 53,
+          "id": 59,
           "title": "CPU by process",
           "description": "Summed over all PIDs and modes; 1 = one full CPU.",
           "datasource": {
@@ -4643,7 +5020,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 116
+            "y": 133
           },
           "targets": [
             {
@@ -4693,7 +5070,7 @@
         },
         {
           "type": "timeseries",
-          "id": 54,
+          "id": 60,
           "title": "Resident memory by process",
           "description": "",
           "datasource": {
@@ -4704,7 +5081,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 116
+            "y": 133
           },
           "targets": [
             {
@@ -4754,7 +5131,7 @@
         },
         {
           "type": "timeseries",
-          "id": 55,
+          "id": 61,
           "title": "Open files by process",
           "description": "",
           "datasource": {
@@ -4765,7 +5142,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 116
+            "y": 133
           },
           "targets": [
             {
@@ -4817,19 +5194,19 @@
     },
     {
       "type": "row",
-      "id": 56,
+      "id": 62,
       "title": "calipers agent",
       "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 124
+        "y": 141
       },
       "panels": [
         {
           "type": "timeseries",
-          "id": 57,
+          "id": 63,
           "title": "Collector duration p99",
           "description": "Slowest hosts dominate.",
           "datasource": {
@@ -4840,7 +5217,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 125
+            "y": 142
           },
           "targets": [
             {
@@ -4890,7 +5267,7 @@
         },
         {
           "type": "timeseries",
-          "id": 58,
+          "id": 64,
           "title": "Collector errors",
           "description": "Only collectors with errors appear.",
           "datasource": {
@@ -4901,7 +5278,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 125
+            "y": 142
           },
           "targets": [
             {
@@ -4952,7 +5329,7 @@
         },
         {
           "type": "timeseries",
-          "id": 59,
+          "id": 65,
           "title": "calipers CPU and memory by host",
           "description": "",
           "datasource": {
@@ -4963,7 +5340,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 125
+            "y": 142
           },
           "targets": [
             {

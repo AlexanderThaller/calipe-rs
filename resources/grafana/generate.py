@@ -115,7 +115,7 @@ add(
 )
 add(
     ts("Average CPU frequency by host", [(f'avg by (host) (cpu_frequency_hertz{{{S}}})', "{{host}}")],
-       unit="hertz", x=0, w=12, desc="Mean clock over all cores. Needs frequency = true in [inputs.cpu]."),
+       unit="hertz", x=0, w=12, desc="Mean clock over all cores; on macOS of the time they were active. Needs frequency = true in [inputs.cpu]."),
     ts("CPU frequency per core (selected hosts)",
        [(f'max by (host, cpu) (cpu_frequency_hertz{{{S}}})', "{{host}} cpu{{cpu}}")],
        unit="hertz", x=12, w=12),
@@ -148,6 +148,35 @@ add(
        unit="percentunit", x=12, w=12, minv=0, maxv=1, no_value="No macOS hosts",
        desc="Share of memory the kernel counts as available when it judges the pressure, "
             "as memory_pressure(1) prints it."),
+)
+
+# ---------------------------------------------------------------- Mac hardware
+row("Mac hardware")
+add(
+    ts("GPU busy by host", [(f'max by (host) (rate(gpu_busy_seconds_total{{{S}}}[{RI}]))', "{{host}}")],
+       unit="percentunit", x=0, w=8, minv=0, maxv=1, no_value="No macOS hosts",
+       desc="Share of time the GPU was powered up. Needs [inputs.gpu]."),
+    ts("Power by host", [
+        (f'max by (host) (sensors_system_power_watts{{{S}}})', "{{host}} system"),
+        (f'max by (host) (rate(gpu_energy_joules_total{{{S}}}[{RI}]))', "{{host}} GPU"),
+    ], unit="watt", x=8, w=8, no_value="No macOS hosts",
+       desc="Whole system from [inputs.sensors], GPU as estimated by the chip."),
+    ts("Fan speed by host", [
+        (f'max by (host, fan) (sensors_fan_rpm{{{S}}})', "{{host}} fan {{fan}}"),
+    ], unit="rotrpm", x=16, w=8, no_value="No macOS hosts", desc="Needs [inputs.sensors]."),
+)
+thermal = ts("Thermal pressure by host",
+             [(f'max by (host) (sensors_thermal_pressure_level{{{S}}})', "{{host}}")],
+             x=0, w=12, minv=0, maxv=4, thresholds=steps((1, "orange"), (2, "red")), no_value="No macOS hosts",
+             desc="From moderate on, macOS slows the machine down to cool it.")
+thermal["fieldConfig"]["defaults"]["mappings"] = [{"type": "value", "options": {
+    "0": {"text": "nominal"}, "1": {"text": "moderate"}, "2": {"text": "heavy"},
+    "3": {"text": "trapping"}, "4": {"text": "sleeping"}}}]
+thermal["options"]["legend"]["calcs"] = ["max", "lastNotNull"]
+add(
+    thermal,
+    ts("GPU memory by host", [(f'max by (host) (gpu_memory_used_bytes{{{S}}})', "{{host}}")],
+       unit="bytes", x=12, w=12, no_value="No macOS hosts", desc="System memory in use by the GPU."),
 )
 
 # ---------------------------------------------------------------- Storage
