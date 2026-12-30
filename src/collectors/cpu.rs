@@ -11,7 +11,9 @@
 //! Linux sources: the `cpuN` and `cpu` lines of `/proc/stat`, in `USER_HZ`
 //! ticks, with Linux's own modes ([`LINUX_MODES`]). Temperatures come from
 //! hwmon: coretemp's `Core N` sensor for the CPUs of that core, or k10temp's
-//! `Tdie` (`Tctl` if there is no `Tdie`) for every CPU of the package.
+//! `Tdie` (`Tctl` if there is no `Tdie`) for every CPU of the package, or,
+//! on ARM boards such as the Raspberry Pi, the `cpu_thermal` thermal zone's
+//! `temp1` for every CPU.
 //! Frequencies come from `cpuN/cpufreq/scaling_cur_freq`.
 //!
 //! macOS source: `host_processor_info(PROCESSOR_CPU_LOAD_INFO)`, ticks per CPU
@@ -51,7 +53,8 @@ pub struct Config {
     #[serde(default = "yes")]
     pub totalcpu: bool,
     /// Export `cpu_temperature_celsius` (needs coretemp(4) or amdtemp(4); on
-    /// Linux the coretemp or k10temp module; not available on macOS).
+    /// Linux the coretemp or k10temp module, or a `cpu_thermal` zone; not
+    /// available on macOS).
     #[serde(default)]
     pub temperature: bool,
     /// Export `cpu_frequency_hertz` (needs cpufreq(4); on Linux cpufreq;
@@ -223,7 +226,7 @@ struct Topology {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq)]
 struct Hwmon<P> {
-    /// The hwmon `name`, e.g. `coretemp` or `k10temp`.
+    /// The hwmon `name`, e.g. `coretemp`, `k10temp` or `cpu_thermal`.
     name: String,
     sensors: Vec<(String, P)>,
 }
@@ -232,7 +235,10 @@ struct Hwmon<P> {
 /// `Core N` to the CPUs with that core ID in the package named by its
 /// `Package id P` sensor, and k10temp's `Tdie` (else `Tctl`) to every CPU of
 /// a package. k10temp devices are matched to packages in order, so `hwmons`
-/// must be sorted by device. Returns each input file with its CPUs.
+/// must be sorted by device. `cpu_thermal` (a system-on-chip thermal zone,
+/// labelled `temp1` because it has no label) measures every CPU, and is only
+/// used when there is no coretemp or k10temp sensor. Returns each input file
+/// with its CPUs.
 #[cfg(any(target_os = "linux", test))]
 fn temperature_sensors<P: Clone>(hwmons: &[Hwmon<P>], cpus: &[Topology]) -> Vec<(P, Vec<u32>)> {
     let mut packages: Vec<u32> = cpus.iter().map(|t| t.package).collect();
@@ -283,6 +289,15 @@ fn temperature_sensors<P: Clone>(hwmons: &[Hwmon<P>], cpus: &[Topology]) -> Vec<
             }
             _ => {}
         }
+    }
+    if out.is_empty()
+        && let Some(input) = hwmons
+            .iter()
+            .filter(|h| h.name == "cpu_thermal")
+            .find_map(|h| h.sensors.iter().find(|(label, _)| label == "temp1"))
+            .map(|(_, input)| input)
+    {
+        out.push((input.clone(), cpus.iter().map(|t| t.cpu).collect()));
     }
     out
 }
@@ -558,8 +573,10 @@ mod linux {
         })
     }
 
-    /// The coretemp and k10temp hwmon devices, sorted by device path so
-    /// k10temp instances come in node (and so package) order.
+    /// The coretemp, k10temp and `cpu_thermal` hwmon devices, sorted by device
+    /// path so k10temp instances come in node (and so package) order.
+    /// Unlabelled sensors (`cpu_thermal` has no `_label` files) are labelled
+    /// with their own name, e.g. `temp1`.
     fn cpu_hwmons() -> Result<Vec<Hwmon<PathBuf>>> {
         let mut found = Vec::new();
         let entries = match std::fs::read_dir(SYS_HWMON) {
@@ -572,7 +589,7 @@ mod linux {
             let Ok(name) = read_trimmed(&dir.join("name")) else {
                 continue;
             };
-            if name != "coretemp" && name != "k10temp" {
+            if !matches!(name.as_str(), "coretemp" | "k10temp" | "cpu_thermal") {
                 continue;
             }
             let mut sensors = Vec::new();
@@ -581,11 +598,19 @@ mod linux {
                 let Some(file) = file.to_str() else {
                     continue;
                 };
-                if let Some(sensor) = file.strip_suffix("_label")
+                if let Some(sensor) = file.strip_suffix("_input")
                     && sensor.starts_with("temp")
                 {
-                    let label = read_trimmed(&dir.join(file))?;
-                    sensors.push((label, dir.join(format!("{sensor}_input"))));
+                    let label_file = dir.join(format!("{sensor}_label"));
+                    let label = match read_trimmed(&label_file) {
+                        Ok(label) => label,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => sensor.to_owned(),
+                        Err(err) => {
+                            return Err(err)
+                                .with_context(|| format!("reading {}", label_file.display()));
+                        }
+                    };
+                    sensors.push((label, dir.join(file)));
                 }
             }
             sensors.sort();
@@ -640,8 +665,8 @@ mod linux {
                 }
                 if temperatures.is_empty() {
                     bail!(
-                        "temperature = true, but there is no coretemp or k10temp hwmon sensor \
-                         (load the coretemp or k10temp module)"
+                        "temperature = true, but there is no coretemp, k10temp or cpu_thermal \
+                         hwmon sensor (load the coretemp or k10temp module)"
                     );
                 }
             }
@@ -967,6 +992,29 @@ btime 1791358996
             [("tdie0", vec![0, 1]), ("tctl1", vec![2])]
         );
         assert_eq!(temperature_sensors(&hwmons[..0], &cpus), []);
+    }
+
+    #[test]
+    fn maps_cpu_thermal_to_every_cpu() {
+        let cpus = [topo(0, 0, 0), topo(1, 0, 1), topo(2, 0, 2), topo(3, 0, 3)];
+        let soc = [
+            hwmon("rpi_volt", &[]),
+            hwmon("cpu_thermal", &[("temp1", "soc")]),
+        ];
+        assert_eq!(
+            temperature_sensors(&soc, &cpus),
+            [("soc", vec![0, 1, 2, 3])]
+        );
+
+        // Core sensors win over the zone.
+        let both = [
+            hwmon("cpu_thermal", &[("temp1", "zone")]),
+            hwmon("k10temp", &[("Tctl", "tctl")]),
+        ];
+        assert_eq!(
+            temperature_sensors(&both, &cpus),
+            [("tctl", vec![0, 1, 2, 3])]
+        );
     }
 
     #[test]

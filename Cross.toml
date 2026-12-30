@@ -1,0 +1,21 @@
+# cross (https://github.com/cross-rs/cross) configuration for Linux targets:
+#
+#   cross build --profile deploy --locked --target aarch64-unknown-linux-gnu
+#
+# The cross images are Ubuntu 16.04, whose protoc (2.6) is too old for
+# metrics-exporter-prometheus' build script, so install a release build. It
+# goes to /usr/local (bin/protoc and include/google/protobuf), where prost-build
+# finds it on PATH and protoc finds its own well-known types.
+
+[build]
+pre-build = [
+  "apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates",
+  "curl -fsSL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-x86_64.zip",
+  "unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*' && chmod 0755 /usr/local/bin/protoc && rm /tmp/protoc.zip",
+]
+
+# .cargo/config.toml builds for the host CPU (-Ctarget-cpu=native), which means
+# nothing for a cross target. Target the Raspberry Pi 4 (Cortex-A72) instead;
+# a target's rustflags take precedence over build.rustflags.
+[target.aarch64-unknown-linux-gnu.env]
+passthrough = ["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Ctarget-cpu=cortex-a72"]

@@ -25,6 +25,21 @@ checks the existing config and that every input can start (`calipers --check-con
 deploy leaves the running version untouched. `--binary PATH` installs a prebuilt binary,
 `--no-restart` skips the restart.
 
+On Linux with systemd it works the same, but installs `/etc/systemd/system/calipers.service`
+(`resources/systemd/calipers.service`, the same hardening as the NixOS module) instead of the rc.d
+script; enable it with `systemctl enable --now calipers` the first time.
+
+For hosts that shouldn't build themselves, such as a Raspberry Pi, cross-build on another machine
+and install with `--binary`. `Cross.toml` makes https://github.com/cross-rs/cross[cross] work
+(it installs a current `protoc` and targets the Pi 4's Cortex-A72 for `aarch64-unknown-linux-gnu`):
+
+[source,sh]
+----
+cross build --profile deploy --locked --target aarch64-unknown-linux-gnu
+rsync -a resources target/aarch64-unknown-linux-gnu/deploy/calipers host:calipers/
+ssh host 'calipers/resources/deploy.sh --binary calipers/calipers'
+----
+
 == Nix
 
 `nix build` builds `calipers` (`deploy` profile, stable Rust from rust-overlay); `nix develop` gives

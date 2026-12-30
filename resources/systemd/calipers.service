@@ -1,0 +1,46 @@
+# systemd unit for calipers on Linux hosts without the NixOS module.
+# resources/deploy.sh installs it to /etc/systemd/system/; enable it with
+#
+#   systemctl enable --now calipers
+#
+# "systemctl reload calipers" sends SIGHUP, which rereads the configuration:
+# changed inputs restart, the others keep running. exporter.listen,
+# global_tags and the hostname need a restart. Override settings (log level,
+# capabilities for the smart input) with "systemctl edit calipers".
+#
+# Keep the hardening in step with nix/module.nix.
+
+[Unit]
+Description=calipers system metrics agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Environment=RUST_LOG=info
+ExecStartPre=/usr/local/bin/calipers --config /usr/local/etc/calipers.toml --check-config
+ExecStart=/usr/local/bin/calipers --config /usr/local/etc/calipers.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+
+# Root with a reduced capability set instead of DynamicUser: the disk input
+# needs the host's mount table, so no option may give the unit its own mount
+# namespace (ProtectSystem, PrivateTmp, PrivateDevices, ProtectKernel*, ...),
+# and smart and zfs need the device nodes.
+#
+# procstat: /proc/<pid>/{io,fd} of other users' processes.
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+# smart: SG_IO ATA pass-through and NVMe admin commands. Add with a drop-in:
+#   [Service]
+#   CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
