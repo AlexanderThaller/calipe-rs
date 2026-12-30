@@ -92,6 +92,7 @@ pub struct Inputs {
     pub diskio: Option<crate::collectors::diskio::Config>,
     #[serde(default)]
     pub dns_query: Vec<crate::collectors::dns_query::Config>,
+    pub gpu: Option<crate::collectors::gpu::Config>,
     #[serde(default)]
     pub http_response: Vec<crate::collectors::http_response::Config>,
     pub internal: Option<crate::collectors::internal::Config>,
@@ -101,6 +102,7 @@ pub struct Inputs {
     pub netstat: Option<crate::collectors::netstat::Config>,
     pub pf: Option<crate::collectors::pf::Config>,
     pub processes: Option<crate::collectors::processes::ProcessesConfig>,
+    pub sensors: Option<crate::collectors::sensors::Config>,
     pub smart: Option<crate::collectors::smart::Config>,
     #[serde(default)]
     pub procstat: Vec<crate::collectors::processes::ProcstatConfig>,

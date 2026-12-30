@@ -37,6 +37,13 @@ macro_rules! freebsd_only {
     };
 }
 
+/// [`stub`] for a collector implemented on macOS only.
+macro_rules! macos_only {
+    ($ty:ident, $name:literal) => {
+        stub!(not(target_os = "macos"), $ty, $name, "macOS");
+    };
+}
+
 /// [`stub`] for a collector implemented on FreeBSD and Linux.
 macro_rules! freebsd_linux_only {
     ($ty:ident, $name:literal) => {
@@ -70,6 +77,7 @@ pub mod cpu;
 pub mod disk;
 pub mod diskio;
 pub mod dns_query;
+pub mod gpu;
 pub mod http_response;
 pub mod internal;
 pub mod kernel;
@@ -78,6 +86,7 @@ pub mod net;
 pub mod netstat;
 pub mod pf;
 pub mod processes;
+pub mod sensors;
 pub mod smart;
 pub mod swap;
 pub mod system;
@@ -161,6 +170,16 @@ pub fn inputs(config: &Config) -> Vec<Input<'_>> {
     if let Some(c) = &i.kernel {
         out.push(Input::new(&["kernel"], interval(c.interval), || {
             kernel::Kernel::new(c)
+        }));
+    }
+    if let Some(c) = &i.gpu {
+        out.push(Input::new(&["gpu"], interval(c.interval), || {
+            gpu::Gpu::new(c)
+        }));
+    }
+    if let Some(c) = &i.sensors {
+        out.push(Input::new(&["sensors"], interval(c.interval), || {
+            sensors::Sensors::new(c)
         }));
     }
     if let Some(c) = &i.zfs {

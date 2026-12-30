@@ -589,8 +589,12 @@ counters are 32 bits wide, so they are accumulated per CPU and the total is summ
 kernel's own sum wraps after weeks). There is no public interface for temperature and frequency.
 Opt-in `temperature` uses IOKit's private `IOHIDEventSystemClient` functions, looked up at run time so
 that a release without them only breaks this option: `cpu_temperature_celsius{sensor}` is the hottest
-and the average of the chip's `tdie` sensors, which can't be assigned to CPUs. `frequency` is a
-startup error.
+and the average of the chip's `tdie` sensors, which can't be assigned to CPUs. Opt-in `frequency` uses
+the private `IOReport` library (also loaded at run time): the time each CPU spent in each performance
+state, times the states' frequencies from the device tree, averaged over the active time since the
+last collection. An idle CPU shows its lowest frequency. It is the frequency the chip asked for: on an
+M6 the efficiency cores match the cycle counter, but under full load the others run 3 to 9% below the
+highest state that is shown.
 
 |mem
 |`host_statistics64(HOST_VM_INFO64)`. `mem_bytes{state}` partitions `hw.memsize_usable` into free,
@@ -642,7 +646,17 @@ Matches getrusage(2) and lsof(8).
 |smart
 |NVMe only, as `diskN`: IOKit's NVMe SMART library (a public header) returns the SMART log page and
 IDENTIFY data, which are parsed as on the other systems. Works without root. Disk images and USB disks
-don't offer it.
+don't offer it. A disk allows only one SMART connection at a time, so calipers opens one per collection
+and closes it again.
+
+|gpu (macOS only)
+|`IOReport`: `gpu_busy_seconds_total` (time in any GPU performance state but off) and
+`gpu_energy_joules_total`, both cumulative, so `rate()` gives utilization and watts.
+`gpu_memory_used_bytes` is from `IOAccelerator` in the I/O Registry. Apple silicon only.
+
+|sensors (macOS only)
+|The SMC: `sensors_fan_rpm`, `sensors_fan_max_rpm` and `sensors_system_power_watts` (key `PSTR`);
+`sensors_thermal_pressure_level` is the public thermal pressure notification. Works without root.
 
 |kernel, zfs, pf
 |Not implemented. macOS has no system-wide counters for context switches, interrupts or syscalls;
@@ -657,11 +671,12 @@ has to enclose its value), procstat against getrusage(2) of a test process and `
 used there: it doesn't show memory and CPU use without an entitlement.
 
 As root (launch daemon) every process is readable (`processes{state="unknown"}` is 0) and
-`netstat_tcp_connections` is there. smart and temperature were compared with small C programs that use
-the same interfaces; the temperatures rise under load.
+`netstat_tcp_connections` is there. smart, temperature, frequency, gpu and sensors were compared with
+small C programs that use the same interfaces, and the frequencies with the cycle counter of a test
+process (`ri_cycles`). Temperature, frequency and power rise under load.
 
-Not yet verified: Intel Macs, other Apple chips (their sensors may have other names; then
-`temperature = true` is a startup error), older macOS releases, external NVMe disks.
+Not yet verified: Intel Macs, other Apple chips (their sensors and CPU states may have
+other names; then `temperature` or `frequency` is a startup error), older macOS releases, external NVMe disks.
 
 [[testing]]
 == Testing and verification
