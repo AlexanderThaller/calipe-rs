@@ -105,7 +105,7 @@ fn parse_proc_stat(text: &str) -> Result<[u64; LINUX_COUNTERS.len()], String> {
     Ok(out)
 }
 
-native_only!(Kernel, "kernel");
+freebsd_linux_only!(Kernel, "kernel");
 
 #[cfg(target_os = "freebsd")]
 pub use freebsd::Kernel;

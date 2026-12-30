@@ -501,7 +501,7 @@ mod sat {
     }
 }
 
-native_only!(Smart, "smart");
+freebsd_linux_only!(Smart, "smart");
 
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
 pub use native::Smart;

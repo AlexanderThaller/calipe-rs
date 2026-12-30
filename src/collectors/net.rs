@@ -17,6 +17,15 @@
 //! operational state: up is 1, unknown (common for virtual interfaces) is
 //! absent, everything else 0.
 //!
+//! macOS source: one `{CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFALLDATA, 0,
+//! IFDATA_GENERAL}` sysctl, which returns a `struct ifmibdata` per interface,
+//! what netstat(1) reads. The `NET_RT_IFLIST2` list most tools use has 64-bit
+//! fields too, but the kernel cuts its byte counters to 32 bits (and rounds
+//! them to 1 KiB). `net_link_up` comes from the media status
+//! (`SIOCGIFXMEDIA`), ifconfig's `status:` line; interfaces without one
+//! (tunnels) have none. A link speed of 2^32 - 1, which the kernel reports for
+//! anything faster than 4.3 Gb/s, counts as unknown.
+//!
 //! Without an `interfaces` list, loopback and administratively down
 //! interfaces are skipped, like Telegraf.
 
@@ -246,6 +255,8 @@ native_only!(Net, "net");
 pub use freebsd::Net;
 #[cfg(target_os = "linux")]
 pub use linux::Net;
+#[cfg(target_os = "macos")]
+pub use macos::Net;
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
@@ -599,6 +610,132 @@ mod linux {
             assert_eq!(parse_speed("1000\n"), Some(1e9));
             assert_eq!(parse_speed("-1\n"), None);
             assert_eq!(parse_speed(""), None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Context,
+        Result,
+    };
+    use metrics::{
+        counter,
+        gauge,
+    };
+
+    use super::{
+        Config,
+        IFF_LOOPBACK,
+        IFF_UP,
+        describe,
+    };
+    use crate::{
+        collector::Collector,
+        counter::Monotonic,
+        sys::macos::{
+            MediaSocket,
+            Mib,
+            c_string,
+            cast_slice,
+        },
+    };
+
+    pub struct Net {
+        config: Config,
+        all: Mib,
+        media: MediaSocket,
+        buf: Vec<u8>,
+        counters: Monotonic,
+    }
+
+    impl Net {
+        pub fn new(config: &Config) -> Result<Self> {
+            Ok(Self {
+                config: config.clone(),
+                all: Mib::from_raw(&[
+                    libc::CTL_NET,
+                    libc::PF_LINK,
+                    libc::NETLINK_GENERIC,
+                    libc::IFMIB_IFALLDATA,
+                    0,
+                    libc::IFDATA_GENERAL,
+                ]),
+                media: MediaSocket::new().context("opening socket for media status")?,
+                buf: Vec::new(),
+                counters: Monotonic::default(),
+            })
+        }
+    }
+
+    /// `ifi_baudrate` saturates at 32 bits, so the maximum means "faster".
+    pub fn link_speed(baudrate: u64) -> Option<f64> {
+        (baudrate > 0 && baudrate != u64::from(u32::MAX)).then_some(baudrate as f64)
+    }
+
+    impl Collector for Net {
+        fn name(&self) -> &'static str {
+            "net"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            self.all
+                .read_into(&mut self.buf)
+                .context("reading interface data (IFMIB_IFALLDATA)")?;
+            let interfaces: Vec<libc::ifmibdata> =
+                cast_slice(&self.buf).context("IFMIB_IFALLDATA")?;
+            for iface in interfaces {
+                let name = c_string(&iface.ifmd_name);
+                // The low 16 bits are the interface's flags.
+                let flag = |flag: i32| iface.ifmd_flags & flag.cast_unsigned() != 0;
+                if !self.config.wants(&name, flag(IFF_UP), flag(IFF_LOOPBACK)) {
+                    continue;
+                }
+                let data = iface.ifmd_data;
+                let counters = [
+                    ("net_received_bytes_total", data.ifi_ibytes),
+                    ("net_sent_bytes_total", data.ifi_obytes),
+                    ("net_received_packets_total", data.ifi_ipackets),
+                    ("net_sent_packets_total", data.ifi_opackets),
+                    ("net_received_multicast_packets_total", data.ifi_imcasts),
+                    ("net_sent_multicast_packets_total", data.ifi_omcasts),
+                    ("net_receive_errors_total", data.ifi_ierrors),
+                    ("net_send_errors_total", data.ifi_oerrors),
+                    ("net_receive_drops_total", data.ifi_iqdrops),
+                    ("net_send_drops_total", u64::from(iface.ifmd_snd_drops)),
+                    ("net_collisions_total", data.ifi_collisions),
+                ];
+                // Recreated interfaces (utun, bridge) start from zero again.
+                for (metric, value) in counters {
+                    let value = self.counters.correct(&format!("{metric}\0{name}"), value);
+                    counter!(metric, "interface" => name.clone()).absolute(value);
+                }
+                if let Some(up) = self.media.link_up(&iface.ifmd_name) {
+                    gauge!("net_link_up", "interface" => name.clone()).set(f64::from(u8::from(up)));
+                }
+                if let Some(speed) = link_speed(data.ifi_baudrate) {
+                    gauge!("net_speed_bits_per_second", "interface" => name).set(speed);
+                }
+            }
+            self.counters.prune();
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn saturated_link_speed_is_unknown() {
+            assert_eq!(link_speed(608_400_000), Some(608_400_000.0));
+            assert_eq!(link_speed(0), None);
+            assert_eq!(link_speed(4_294_967_295), None, "10GBASE-T");
         }
     }
 }

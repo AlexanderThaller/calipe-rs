@@ -43,6 +43,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "ansi",
 ] }
 
+# Already in the tree through rustls-platform-verifier.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [[bin]]
 name = "calipers"
 path = "src/main.rs"

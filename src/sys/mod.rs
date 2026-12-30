@@ -1,9 +1,13 @@
-//! Platform-specific system access for FreeBSD and Linux.
+//! Platform-specific system access for FreeBSD, Linux and macOS.
 
 #[cfg(target_os = "freebsd")]
 pub mod freebsd;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+pub mod sysctl;
 
 use std::{
     ffi::CStr,
@@ -16,7 +20,9 @@ pub fn self_rss_bytes() -> io::Result<u64> {
     return freebsd::self_rss_bytes();
     #[cfg(target_os = "linux")]
     return linux::self_rss_bytes();
-    #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    return macos::self_rss_bytes();
+    #[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")))]
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -32,6 +38,13 @@ pub fn self_cpu_seconds() -> io::Result<(f64, f64)> {
     Ok((timeval_secs(usage.ru_utime), timeval_secs(usage.ru_stime)))
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        clippy::cast_lossless,
+        reason = "tv_usec is 64 bits wide on the other platforms"
+    )
+)]
 pub fn timeval_secs(tv: libc::timeval) -> f64 {
     tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6
 }

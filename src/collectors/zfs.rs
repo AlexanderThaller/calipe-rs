@@ -520,7 +520,7 @@ fn kstat_metric(kstat: &str, field: &str, signed: bool) -> (String, Kind) {
     (metric, kind)
 }
 
-native_only!(Zfs, "zfs");
+freebsd_linux_only!(Zfs, "zfs");
 
 #[cfg(target_os = "freebsd")]
 pub use freebsd::Zfs;

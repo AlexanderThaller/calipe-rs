@@ -21,12 +21,19 @@
 //! `/sys/block`, including virtual ones like zram, dm and md, but no
 //! partitions), except loop and ram devices that never did I/O. `devices`
 //! may name partitions too.
+//!
+//! macOS source: the `Statistics` of every `IOBlockStorageDriver` in the I/O
+//! Registry, what iostat(8) reads: operations, bytes and time for reads and
+//! writes, per whole disk (`disk0`). Attached disk images are block devices
+//! too. Synthesized APFS disks (`disk3`) have no driver of their own. macOS
+//! counts no other request types and has neither busy time nor a queue
+//! length, so `diskio_busy_seconds_total` and `diskio_in_progress` are absent.
 
 // The helpers are only used by the FreeBSD and Linux implementations (and
 // tests).
 #![cfg_attr(
-    not(any(target_os = "freebsd", target_os = "linux")),
-    expect(dead_code, reason = "used by the FreeBSD and Linux implementations")
+    not(any(target_os = "freebsd", target_os = "linux", target_os = "macos")),
+    expect(dead_code, reason = "used by the platform implementations")
 )]
 
 use std::time::Duration;
@@ -48,7 +55,12 @@ pub struct Config {
 }
 
 pub fn describe() {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    describe_counter!(
+        "diskio_operations_total",
+        "Completed requests by type (read, write)."
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     describe_counter!(
         "diskio_operations_total",
         "Completed requests by type (read, write, free = TRIM/DELETE, other = e.g. cache flush)."
@@ -66,11 +78,14 @@ pub fn describe() {
         "diskio_time_seconds_total",
         "Total time spent on completed requests, by type. Cumulative; use rate()."
     );
-    describe_gauge!(
-        "diskio_busy_seconds_total",
-        "Time with at least one request outstanding. Cumulative; rate() is the busy fraction."
-    );
-    describe_gauge!("diskio_in_progress", "Requests currently outstanding.");
+    #[cfg(not(target_os = "macos"))]
+    {
+        describe_gauge!(
+            "diskio_busy_seconds_total",
+            "Time with at least one request outstanding. Cumulative; rate() is the busy fraction."
+        );
+        describe_gauge!("diskio_in_progress", "Requests currently outstanding.");
+    }
 }
 
 /// `DEVSTAT_VERSION` this parser understands.
@@ -103,7 +118,7 @@ const DEVSTAT_TYPE_PASS: u32 = 0x100;
 
 /// Transaction types in `bytes[]`/`operations[]`/`duration[]` order
 /// (`devstat_trans_flags`).
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "freebsd")]
 pub const TYPES: [&str; 4] = ["other", "read", "write", "free"];
 
 /// The same slots under the names `/proc/diskstats` and the block layer use.
@@ -302,6 +317,8 @@ native_only!(DiskIo, "diskio");
 pub use freebsd::DiskIo;
 #[cfg(target_os = "linux")]
 pub use linux::DiskIo;
+#[cfg(target_os = "macos")]
+pub use macos::DiskIo;
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
@@ -559,6 +576,96 @@ mod linux {
             }
             self.devices
                 .retain(|_, device| now.duration_since(device.seen) < RETENTION);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{
+        Context,
+        Result,
+    };
+    use metrics::{
+        counter,
+        gauge,
+    };
+
+    use super::{
+        Config,
+        describe,
+    };
+    use crate::{
+        collector::Collector,
+        counter::Monotonic,
+        sys::macos::block_devices,
+    };
+
+    /// (type label, operations key, bytes key, time key in nanoseconds).
+    const TYPES: [(&str, &str, &str, &str); 2] = [
+        (
+            "read",
+            "Operations (Read)",
+            "Bytes (Read)",
+            "Total Time (Read)",
+        ),
+        (
+            "write",
+            "Operations (Write)",
+            "Bytes (Write)",
+            "Total Time (Write)",
+        ),
+    ];
+
+    pub struct DiskIo {
+        config: Config,
+        counters: Monotonic,
+    }
+
+    impl DiskIo {
+        pub fn new(config: &Config) -> Result<Self> {
+            block_devices().context("reading the I/O Registry")?;
+            Ok(Self {
+                config: config.clone(),
+                counters: Monotonic::default(),
+            })
+        }
+    }
+
+    impl Collector for DiskIo {
+        fn name(&self) -> &'static str {
+            "diskio"
+        }
+
+        fn describe(&self) {
+            describe();
+        }
+
+        async fn collect(&mut self) -> Result<()> {
+            for dev in block_devices().context("reading the I/O Registry")? {
+                if !self.config.devices.is_empty() && !self.config.devices.contains(&dev.name) {
+                    continue;
+                }
+                for (typ, operations, bytes, time) in TYPES {
+                    let labels = [("device", dev.name.clone()), ("type", typ.to_owned())];
+                    // Disk numbers are reused, so the counters can restart.
+                    let mut total = |key: &str| {
+                        let raw = dev.statistic(key)?;
+                        Some(self.counters.correct(&format!("{key}\0{}", dev.name), raw))
+                    };
+                    if let Some(operations) = total(operations) {
+                        counter!("diskio_operations_total", &labels).absolute(operations);
+                    }
+                    if let Some(bytes) = total(bytes) {
+                        counter!("diskio_bytes_total", &labels).absolute(bytes);
+                    }
+                    if let Some(nanos) = total(time) {
+                        gauge!("diskio_time_seconds_total", &labels).set(nanos as f64 / 1e9);
+                    }
+                }
+            }
+            self.counters.prune();
             Ok(())
         }
     }

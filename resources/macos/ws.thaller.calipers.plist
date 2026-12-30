@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd job for calipers, see "macOS" in README.adoc. Runs as root,
+     because macOS hides other users' processes and the TCP sockets otherwise. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>ws.thaller.calipers</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/calipers</string>
+		<string>--config</string>
+		<string>/usr/local/etc/calipers.toml</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>RUST_LOG</key>
+		<string>info</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/var/log/calipers.log</string>
+</dict>
+</plist>

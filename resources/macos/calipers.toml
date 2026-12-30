@@ -1,0 +1,37 @@
+# calipers configuration for macOS. The kernel, zfs, smart and pf inputs don't
+# exist there, and neither do cpu's temperature and frequency options.
+
+[agent]
+interval = "10s"
+# hostname = ""          # default: gethostname()
+# omit_hostname = false
+
+[exporter]
+listen = "127.0.0.1:9273"   # "0.0.0.0:9273" to scrape from other hosts
+
+[inputs.cpu]
+
+[inputs.disk]
+# The volumes of an APFS container share its space, so one of them is enough:
+# mount_points = ["/System/Volumes/Data"]
+
+[inputs.diskio]
+# devices = ["disk0"]    # default: all, including attached disk images
+
+[inputs.mem]
+
+[inputs.net]
+interfaces = ["en*"]     # default: all up, non-loopback
+
+[inputs.netstat]
+
+[inputs.processes]
+
+[[inputs.procstat]]
+exe = "^calipers$"
+
+[inputs.swap]
+
+[inputs.system]
+
+[inputs.internal]
