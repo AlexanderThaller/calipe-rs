@@ -461,7 +461,8 @@ have are absent, not zero.
 |cpu
 |`/proc/stat` `cpuN` and `cpu` lines in USER_HZ ticks. Modes: user, nice, system, idle, iowait, irq,
 softirq, steal (guest time is already in user and nice). Opt-in temperature from hwmon: coretemp
-`Core N` per core, k10temp `Tdie`/`Tctl` per package. Opt-in frequency from
+`Core N` per core, k10temp `Tdie`/`Tctl` per package, or (ARM SoCs such as the Raspberry Pi, when
+neither exists) the `cpu_thermal` zone's `temp1` for every CPU. Opt-in frequency from
 `cpufreq/scaling_cur_freq`. Matches `/proc/stat` divided by `getconf CLK_TCK`.
 
 |mem
